@@ -76,6 +76,13 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Preserve RExt playback when a signalled transform-skip threshold exceeds
+  the SPS maximum transform size: bound the effective presence threshold
+  to that maximum instead of rejecting the stream. Checked derivation
+  still rejects arithmetic overflow, and all other activation bounds
+  remain enforced. The Sony persistent-parameter-set FATE case matches
+  FFmpeg in serial and two-thread decoding.
+
 - Frame presentation timestamp (PTS) contract: each output frame carries
   exactly the PTS of the packet that began its access unit, or None if the
   packet was untimed or an earlier access unit in the same packet took it.

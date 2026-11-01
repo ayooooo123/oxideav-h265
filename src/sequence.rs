@@ -1869,6 +1869,7 @@ struct Geometry {
     min_cb_log2: u32,
     min_tb_log2: u32,
     max_tb_log2: u32,
+    max_transform_skip_log2: u32,
     chroma_array_type: u8,
     pic_w_ctbs: u32,
     pic_h_ctbs: u32,
@@ -1901,16 +1902,24 @@ impl Geometry {
                 "log2_parallel_merge_level_minus2 exceeds CtbLog2SizeY - 2",
             ));
         }
+        let mut max_transform_skip_log2 = 2;
         if let Some(range) = pps.pps_range_extension.as_ref() {
             if range.diff_cu_chroma_qp_offset_depth > log2_diff_cb {
                 return Err(SequenceError::Malformed(
                     "diff_cu_chroma_qp_offset_depth exceeds log2_diff_max_min_luma_coding_block_size",
                 ));
             }
-            if range.log2_max_transform_skip_block_size_minus2 + 2 > max_tb_log2 {
-                return Err(SequenceError::Malformed(
-                    "log2_max_transform_skip_block_size_minus2 exceeds MaxTbLog2SizeY - 2",
-                ));
+            if pps.transform_skip_enabled_flag {
+                // Only a presence threshold, not a transform dimension. Oversized
+                // thresholds occur in existing RExt streams; clipping to the SPS
+                // maximum preserves their gate for every possible transform.
+                max_transform_skip_log2 = range
+                    .log2_max_transform_skip_block_size_minus2
+                    .checked_add(2)
+                    .ok_or(SequenceError::Malformed(
+                        "log2_max_transform_skip_block_size_minus2 overflows",
+                    ))?
+                    .min(max_tb_log2);
             }
         }
         let ctb = 1u32 << ctb_log2;
@@ -1937,6 +1946,7 @@ impl Geometry {
             min_cb_log2,
             min_tb_log2,
             max_tb_log2,
+            max_transform_skip_log2,
             chroma_array_type,
             pic_w_ctbs: width.div_ceil(ctb),
             pic_h_ctbs: height.div_ceil(ctb),
@@ -2420,8 +2430,7 @@ fn build_slice_data_params(
             .as_ref()
             .is_some_and(|s| s.residual_adaptive_colour_transform_enabled_flag),
         transform_skip_enabled_flag: pps.transform_skip_enabled_flag,
-        log2_max_transform_skip_size: pps_range
-            .map_or(2, |r| r.log2_max_transform_skip_block_size_minus2 + 2),
+        log2_max_transform_skip_size: geom.max_transform_skip_log2,
         implicit_rdpcm_enabled_flag: sps
             .sps_range_extension
             .as_ref()
@@ -2835,4 +2844,43 @@ fn split_substreams(
     }
     ranges.push((first_stripped, rbsp_len));
     Ok(ranges)
+}
+
+#[cfg(test)]
+mod transform_skip_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_transform_skip_threshold_is_bounded_without_rejecting_rext() {
+        let units = crate::nal::collect_nal_units(include_bytes!(
+            "../tests/fixture_bytes/sony-transform-skip-parameter-sets.hevc"
+        ))
+        .unwrap();
+        let sps = SeqParameterSet::parse(
+            &units.iter().find(|n| n.header.nal_unit_type == 33).unwrap().rbsp,
+        )
+        .unwrap();
+        let mut pps = PicParameterSet::parse(
+            &units.iter().find(|n| n.header.nal_unit_type == 34).unwrap().rbsp,
+        )
+        .unwrap();
+        assert!(pps.transform_skip_enabled_flag);
+        assert_eq!(
+            pps.pps_range_extension.as_ref().unwrap().log2_max_transform_skip_block_size_minus2,
+            6
+        );
+        let geom = Geometry::derive(&sps, &pps).unwrap();
+        assert_eq!(geom.max_tb_log2, 5);
+        assert_eq!(geom.max_transform_skip_log2, 5);
+
+        for value in [u32::MAX - 1, u32::MAX] {
+            pps.pps_range_extension.as_mut().unwrap().log2_max_transform_skip_block_size_minus2 = value;
+            assert!(Geometry::derive(&sps, &pps).is_err());
+        }
+        pps.transform_skip_enabled_flag = false;
+        assert_eq!(Geometry::derive(&sps, &pps).unwrap().max_transform_skip_log2, 2);
+        pps.transform_skip_enabled_flag = true;
+        pps.pps_range_extension.as_mut().unwrap().log2_max_transform_skip_block_size_minus2 = 1;
+        assert_eq!(Geometry::derive(&sps, &pps).unwrap().max_transform_skip_log2, 3);
+    }
 }

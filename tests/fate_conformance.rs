@@ -139,6 +139,20 @@ fn check(path: &Path, dir: &Path) -> Result<(), String> {
 }
 
 #[test]
+fn sony_oversized_transform_skip_threshold_decodes_bit_exact() {
+    let fate = std::env::var_os("FATE_SUITE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("projects/fate-suite"));
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/hevc-sony-oracle");
+    fs::create_dir_all(&dir).unwrap();
+    check(
+        &fate.join("hevc-conformance/PERSIST_RPARAM_A_RExt_Sony_1.bit"),
+        &dir,
+    )
+    .unwrap();
+}
+
+#[test]
 fn original_fate_main_main10_and_rext_complete_output() {
     let fate = std::env::var_os("FATE_SUITE")
         .map(PathBuf::from)
