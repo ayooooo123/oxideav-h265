@@ -181,17 +181,32 @@ fn with_sao_offset_scales(stream: &[u8], (luma, chroma): (u32, u32)) -> Vec<u8> 
             w.ue(chroma); // log2_sao_offset_scale_chroma
             w.rbsp_trailing_bits();
             let extended = w.finish();
-            let range = PicParameterSet::parse(&extended)
-                .expect("extended PPS")
-                .pps_range_extension
-                .expect("range extension");
-            assert_eq!(
-                (
-                    range.log2_sao_offset_scale_luma,
-                    range.log2_sao_offset_scale_chroma
-                ),
-                (luma, chroma)
-            );
+            if luma > 6 || chroma > 6 {
+                let (field, value) = if luma > 6 {
+                    ("log2_sao_offset_scale_luma", luma)
+                } else {
+                    ("log2_sao_offset_scale_chroma", chroma)
+                };
+                assert_eq!(
+                    PicParameterSet::parse(&extended).unwrap_err(),
+                    oxideav_h265::pps::PpsError::ValueOutOfRange {
+                        field,
+                        got: i64::from(value),
+                    }
+                );
+            } else {
+                let range = PicParameterSet::parse(&extended)
+                    .expect("extended PPS")
+                    .pps_range_extension
+                    .expect("range extension");
+                assert_eq!(
+                    (
+                        range.log2_sao_offset_scale_luma,
+                        range.log2_sao_offset_scale_chroma
+                    ),
+                    (luma, chroma)
+                );
+            }
             coded(u, &extended)
         })
         .collect();
