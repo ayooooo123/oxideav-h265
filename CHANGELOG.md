@@ -76,6 +76,16 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Tile-parallel decoding derives tile-boundary CU deblocking strengths and
+  slice-boundary gates only after merging every tile's motion and slice
+  maps. Previously an absent neighbouring tile looked intra-coded and
+  belonged to slice zero: provisional nonzero strengths could survive a
+  later zero result, while same-slice filtering could be disabled at tile
+  edges. This adapts the complete-picture neighbour state used by upstream
+  frame threading without importing that threading implementation or its
+  parameter/reference validation changes. `tests/cisco_tiles.rs` checks
+  every frame of both staged Cisco FATE streams at two threads.
+
 - Preserve RExt playback when a signalled transform-skip threshold exceeds
   the SPS maximum transform size: bound the effective presence threshold
   to that maximum instead of rejecting the stream. Checked derivation

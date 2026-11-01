@@ -1108,12 +1108,12 @@ impl<'a> PictureReconstructor<'a> {
         if slice.deblock_enabled {
             let (bx0, by0) = self.band.map_or((0, 0), |(x0, y0, _, _)| (x0, y0));
             for desc in &self.deblock_cus {
-                self.edges.add_cu(&self.field, desc);
-                // A CU on a tile band's left / top boundary reads its
-                // p-side cells from another tile: re-derive it later
-                // over the merged motion field.
+                // A tile-boundary CU needs the merged p-side motion
+                // and slice identity. Do not retain provisional strengths.
                 if (bx0 > 0 && desc.cu.x_cb == bx0) || (!self.halo && desc.cu.y_cb == by0) {
                     self.boundary_cus.push(desc.clone());
+                } else {
+                    self.edges.add_cu(&self.field, desc);
                 }
             }
         }

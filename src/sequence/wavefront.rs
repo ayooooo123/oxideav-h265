@@ -1183,8 +1183,22 @@ pub(super) fn decode_tiles(
     // top edge belongs to another tile — derive those CUs' strengths
     // over the whole picture's motion field.
     let deferred = std::mem::take(&mut merged.deferred_cus);
-    for desc in &deferred {
-        merged.edges.add_cu(&merged.field, desc);
+    let tiling = geom.tiling()?;
+    for mut desc in deferred {
+        let x = desc.cu.x_cb;
+        let y = desc.cu.y_cb;
+        let rs = (y >> geom.ctb_log2) * w_ctbs + (x >> geom.ctb_log2);
+        let boundary_ok = |nx: usize, ny: usize| {
+            let nb = (ny >> geom.ctb_log2) * w_ctbs + (nx >> geom.ctb_log2);
+            let same_slice = merged.slice_addr[rs] == merged.slice_addr[nb];
+            let same_tile = tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs as u32))
+                == tiling.tile_id(tiling.ctb_addr_rs_to_ts(nb as u32));
+            (same_slice || merged.filter_across[rs])
+                && (same_tile || inputs.slice_ctx.filter_across_tiles)
+        };
+        desc.filter_left = x > 0 && boundary_ok(x - 1, y);
+        desc.filter_top = y > 0 && boundary_ok(x, y - 1);
+        merged.edges.add_cu(&merged.field, &desc);
     }
     Ok(merged)
 }
