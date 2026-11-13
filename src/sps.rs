@@ -762,6 +762,7 @@ impl SpsSccExtension {
     /// selects `numComps` (1 if 0, else 3) and `bit_depth_luma` /
     /// `bit_depth_chroma` give the `u(v)` width of each palette
     /// predictor initializer component.
+    #[cold]
     fn parse(
         br: &mut BitReader,
         chroma_format_idc: u8,
@@ -909,6 +910,7 @@ pub struct SpsRangeExtension {
 impl SpsRangeExtension {
     /// Decode the nine `u(1)` flags of `sps_range_extension()`
     /// (§7.3.2.2.2) in bit-stream order.
+    #[cold]
     fn parse(br: &mut BitReader) -> Result<Self, SpsError> {
         Ok(Self {
             transform_skip_rotation_enabled_flag: br.u1()? != 0,
@@ -1093,6 +1095,7 @@ impl SeqParameterSet {
     /// Parse `seq_parameter_set_rbsp()` starting from the first bit
     /// of the (already-unescaped) RBSP body — i.e. after the two-byte
     /// NAL header has been removed (see [`crate::nal::NalUnit`]).
+    #[cold]
     pub fn parse(rbsp: &[u8]) -> Result<Self, SpsError> {
         let mut br = BitReader::new(rbsp);
         Self::parse_inner(&mut br, rbsp, 0, None)
@@ -1111,6 +1114,7 @@ impl SeqParameterSet {
     /// # Errors
     /// [`SpsError`] on truncation, a range violation, or a
     /// multilayer-extension SPS without a usable VPS.
+    #[cold]
     pub fn parse_layered(
         rbsp: &[u8],
         nuh_layer_id: u8,
@@ -1182,6 +1186,7 @@ impl SeqParameterSet {
         Ok(out)
     }
 
+    #[cold]
     fn parse_inner(
         br: &mut BitReader<'_>,
         rbsp: &[u8],

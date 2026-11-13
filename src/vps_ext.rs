@@ -85,6 +85,7 @@ pub struct RepFormat {
 }
 
 impl RepFormat {
+    #[cold]
     fn parse(br: &mut BitReader<'_>, prev: Option<&RepFormat>) -> Result<Self, VpsError> {
         let pic_width_vps_in_luma_samples = br.u(16)? as u16;
         let pic_height_vps_in_luma_samples = br.u(16)? as u16;
@@ -618,6 +619,7 @@ impl VpsExtension {
     ///
     /// # Errors
     /// [`VpsError`] on truncation or an F.7.4.3.1.1 range violation.
+    #[cold]
     pub fn parse(br: &mut BitReader<'_>, inp: &VpsExtensionInputs<'_>) -> Result<Self, VpsError> {
         let max_layers_minus1 = usize::from(inp.max_layers_minus1).min(MAX_LAYERS_MINUS1);
         let num_layers = max_layers_minus1 + 1;
@@ -1234,6 +1236,7 @@ impl VpsExtension {
 }
 
 impl VpsVui {
+    #[cold]
     fn parse(
         br: &mut BitReader<'_>,
         inp: &VpsExtensionInputs<'_>,
@@ -1419,6 +1422,7 @@ impl VpsVui {
 /// Walk `vps_vui_bsp_hrd_params( )` (F.7.3.2.1.6), returning
 /// `vps_num_add_hrd_params`. The additional `hrd_parameters( )` bodies
 /// are parsed (to advance the reader exactly) and dropped.
+#[cold]
 fn parse_bsp_hrd_params(
     br: &mut BitReader<'_>,
     inp: &VpsExtensionInputs<'_>,

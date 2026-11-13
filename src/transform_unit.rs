@@ -443,6 +443,7 @@ fn decode_one_cross_comp_pred(
 /// Decode one `residual_coding( )` invocation for the given component,
 /// deriving the §7.4.9.11 scan order and assembling the
 /// [`ResidualCodingParams`].
+#[inline(always)]
 fn decode_one_residual(
     engine: &mut CabacEngine<'_>,
     ctx: &mut SliceContexts,

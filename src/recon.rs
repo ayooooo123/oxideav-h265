@@ -38,7 +38,7 @@ use crate::picture::{clip1, sub_wh_c, Picture, Plane};
 use crate::scaling_list::ScalingFactors;
 use crate::slice_data::{CodingQuadtree, CodingTreeUnit, CodingUnit, IntraLumaMode};
 use crate::transform::{
-    rdpcm_accumulate, residual_block, BlockParams, Component as TfComponent, PredMode,
+    rdpcm_accumulate, BlockParams, Component as TfComponent, PredMode,
     TransformError,
 };
 use crate::transform_tree::TransformTree;
@@ -468,14 +468,70 @@ fn reconstruct_intra_block(
     yb: usize,
     n_tbs: usize,
     pred_mode_intra: u8,
-    residual: Option<&[i32]>,
+    residual: Option<&crate::residual::ResidualBlock>,
     qp: u32,
     transquant_bypass: bool,
     transform_skip: bool,
     ccp: Option<CcpInput<'_>>,
+    keep_residual: bool,
 ) -> Result<Option<Vec<i32>>, ReconError> {
+    std::thread_local! {
+        static INTRA_RES_BUF: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !keep_residual && ccp.is_none() {
+        if let Some(rb) = residual {
+            return INTRA_RES_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let count = n_tbs * n_tbs;
+                if buf.len() < count {
+                    buf.resize(count, 0);
+                }
+                let out = &mut buf[..count];
+                intra_residual_array_into(
+                    params,
+                    cidx,
+                    n_tbs,
+                    pred_mode_intra,
+                    &rb.levels,
+                    qp,
+                    transquant_bypass,
+                    transform_skip,
+                    residual_support(rb),
+                    out,
+                )?;
+                predict_add_store(
+                    pic,
+                    params,
+                    ctx,
+                    plane,
+                    ip_component,
+                    xb,
+                    yb,
+                    n_tbs,
+                    pred_mode_intra,
+                    transquant_bypass,
+                    Some(&*out),
+                )?;
+                Ok(None)
+            });
+        }
+        predict_add_store(
+            pic,
+            params,
+            ctx,
+            plane,
+            ip_component,
+            xb,
+            yb,
+            n_tbs,
+            pred_mode_intra,
+            transquant_bypass,
+            None,
+        )?;
+        return Ok(None);
+    }
     // §8.6.2 residual array (zero when the block has no coded coeffs).
-    let res: Option<Vec<i32>> = match residual {
+    let res: Option<Vec<i32>> = match residual.map(|rb| rb.levels.as_slice()) {
         Some(levels) => Some(intra_residual_array(
             params,
             cidx,
@@ -538,6 +594,25 @@ fn intra_residual_array(
     transquant_bypass: bool,
     transform_skip: bool,
 ) -> Result<Vec<i32>, ReconError> {
+    let mut r = vec![0; n_tbs * n_tbs];
+    intra_residual_array_into(params, cidx, n_tbs, pred_mode_intra, levels, qp,
+        transquant_bypass, transform_skip, None, &mut r)?;
+    Ok(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn intra_residual_array_into(
+    params: &ReconParams,
+    cidx: TfComponent,
+    n_tbs: usize,
+    pred_mode_intra: u8,
+    levels: &[i32],
+    qp: u32,
+    transquant_bypass: bool,
+    transform_skip: bool,
+    extent: Option<(usize, usize)>,
+    r: &mut [i32],
+) -> Result<(), ReconError> {
     let bit_depth = match cidx {
         TfComponent::Luma => params.bit_depth_luma,
         TfComponent::Cb | TfComponent::Cr => params.bit_depth_chroma,
@@ -554,7 +629,7 @@ fn intra_residual_array(
         transform_skip_rotation_enabled: params.transform_skip_rotation_enabled,
     };
     let m = scaling_matrix(params, n_tbs, PredMode::Intra, cidx, transform_skip);
-    let mut r = residual_block(levels, m, bp)?;
+    crate::transform::residual_block_into(levels, m, bp, extent, r)?;
     // §8.4.4.1: residualDpcm — implicit RDPCM applies the §8.6.5
     // directional residual modification to intra blocks in
     // transform-skip / transquant-bypass form whose prediction mode is
@@ -564,9 +639,9 @@ fn intra_residual_array(
         && (transform_skip || transquant_bypass)
         && (pred_mode_intra == 10 || pred_mode_intra == 26)
     {
-        rdpcm_accumulate(&mut r, n_tbs, pred_mode_intra == 26);
+        rdpcm_accumulate(r, n_tbs, pred_mode_intra == 26);
     }
-    Ok(r)
+    Ok(())
 }
 
 /// §8.4.4.2.1 prediction + §8.6.7 picture construction for one intra
@@ -844,8 +919,11 @@ fn add_residual(
     let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
     for (y, r) in residual[..w * h].chunks_exact(w).enumerate() {
         let o = (y0 + y - oy) * stride + (x0 - ox);
-        for (d, &r) in buf[o..o + w].iter_mut().zip(r) {
-            *d = (i32::from(*d) + r).clamp(0, max) as u16;
+        let dst_row = &mut buf[o..o + w];
+        if !crate::simd::add_residual_row(dst_row, r, max) {
+            for (d, &r) in dst_row.iter_mut().zip(r) {
+                *d = (i32::from(*d) + r).clamp(0, max) as u16;
+            }
         }
     }
 }
@@ -1003,6 +1081,71 @@ impl ResidualWalk<'_> {
                     add_block(pic, TfComponent::Cr, (x0, y0), n_tbs, &r_cr);
                     return Ok(());
                 }
+                if unit.cross_comp_pred_cb.is_none() && unit.cross_comp_pred_cr.is_none() {
+                    std::thread_local! {
+                        static INTER_RES_BUF: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    return INTER_RES_BUF.with(|cell| -> Result<(), ReconError> {
+                        let mut buf = cell.borrow_mut();
+                        if buf.len() < 1024 {
+                            buf.resize(1024, 0);
+                        }
+                        if let Some(rb) = &unit.residual_luma {
+                            let out = &mut buf[..n_tbs * n_tbs];
+                            inter_residual_block_into(
+                                params,
+                                rb,
+                                TfComponent::Luma,
+                                luma_qp(params, qp_y),
+                                transquant_bypass,
+                                out,
+                            )?;
+                            add_block(pic, TfComponent::Luma, (x0, y0), n_tbs, out);
+                        }
+                        if params.chroma_array_type != 0 {
+                            let (sw, sh) = sub_wh_c(params.chroma_array_type);
+                            let (xb, yb) =
+                                if log2_trafo_size == 2 && params.chroma_array_type != 3 {
+                                    (x0 & !7, y0 & !7)
+                                } else {
+                                    (x0, y0)
+                                };
+                            for (cidx, blocks) in [
+                                (TfComponent::Cb, &unit.residual_cb),
+                                (TfComponent::Cr, &unit.residual_cr),
+                            ] {
+                                let halves = if matches!(cidx, TfComponent::Cb) {
+                                    unit.cbf_cb_halves
+                                } else {
+                                    unit.cbf_cr_halves
+                                };
+                                let mut next = 0;
+                                let count = if params.chroma_array_type == 2 { 2 } else { 1 };
+                                for (v, &coded) in halves.iter().enumerate().take(count) {
+                                    if !coded {
+                                        continue;
+                                    }
+                                    let Some(rb) = blocks.get(next) else {
+                                        break;
+                                    };
+                                    next += 1;
+                                    let n = rb.size();
+                                    let out = &mut buf[..n * n];
+                                    inter_residual_block_into(
+                                        params,
+                                        rb,
+                                        cidx,
+                                        chroma_qp(params, qp_y, cidx),
+                                        transquant_bypass,
+                                        out,
+                                    )?;
+                                    add_block(pic, cidx, (xb / sw, yb / sh + v * n), n, out);
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                }
                 // Luma residual (§8.6.2 with the MODE_INTER path). The
                 // array is kept for the §8.5.4.3 step-5 cross-component
                 // prediction of this unit's chroma blocks (4:4:4).
@@ -1158,6 +1301,19 @@ fn inter_residual_block(
     qp: u32,
     transquant_bypass: bool,
 ) -> Result<Vec<i32>, ReconError> {
+    let mut r = vec![0; rb.size() * rb.size()];
+    inter_residual_block_into(params, rb, cidx, qp, transquant_bypass, &mut r)?;
+    Ok(r)
+}
+
+pub(crate) fn inter_residual_block_into(
+    params: &ReconParams,
+    rb: &crate::residual::ResidualBlock,
+    cidx: TfComponent,
+    qp: u32,
+    transquant_bypass: bool,
+    r: &mut [i32],
+) -> Result<(), ReconError> {
     let n_tbs = rb.size();
     let bit_depth = match cidx {
         TfComponent::Luma => params.bit_depth_luma,
@@ -1175,14 +1331,39 @@ fn inter_residual_block(
         transform_skip_rotation_enabled: params.transform_skip_rotation_enabled,
     };
     let m = scaling_matrix(params, n_tbs, PredMode::Inter, cidx, rb.transform_skip);
-    let mut r = residual_block(&rb.levels, m, bp)?;
+    let extent = residual_support(rb);
+    crate::transform::residual_block_into(&rb.levels, m, bp, extent, r)?;
     // §8.5.4.2 step 3 / §8.5.4.3 step 4: when explicit_rdpcm_flag is 1,
     // the §8.6.5 directional residual modification is invoked with
     // mDir = explicit_rdpcm_dir_flag (0 horizontal, 1 vertical).
     if rb.explicit_rdpcm_flag {
-        rdpcm_accumulate(&mut r, n_tbs, rb.explicit_rdpcm_dir_flag);
+        rdpcm_accumulate(r, n_tbs, rb.explicit_rdpcm_dir_flag);
     }
-    Ok(r)
+    Ok(())
+}
+
+/// DC is the first cell in every supported scan; other scans may visit
+/// columns or rows beyond the last cell, so conservatively retain the block.
+fn residual_support(rb: &crate::residual::ResidualBlock) -> Option<(usize, usize)> {
+    if rb.last_sig_coeff_x == 0 && rb.last_sig_coeff_y == 0 {
+        Some((1, 1))
+    } else if rb.last_sig_coeff_x < 4 && rb.last_sig_coeff_y < 4 {
+        let n = rb.size();
+        let mut cols = 1usize;
+        let mut rows = 1usize;
+        for y in 0..4.min(n) {
+            let row = &rb.levels[y * n..y * n + 4.min(n)];
+            for (x, &v) in row.iter().enumerate() {
+                if v != 0 {
+                    cols = cols.max(x + 1);
+                    rows = y + 1;
+                }
+            }
+        }
+        Some((cols, rows))
+    } else {
+        None
+    }
 }
 
 /// Per-picture intra-reconstruction neighbour state — the §8.4.2
@@ -2507,7 +2688,7 @@ fn reconstruct_transform_unit(
 
     // Luma block: `qp_y` is the CU's §8.6.1-derived QpY.
     let luma_qp = luma_qp(params, qp_y);
-    let luma_levels = unit.residual_luma.as_ref().map(|rb| rb.levels.as_slice());
+    let luma_levels = unit.residual_luma.as_ref();
     let luma_ts = unit
         .residual_luma
         .as_ref()
@@ -2530,6 +2711,7 @@ fn reconstruct_transform_unit(
         transquant_bypass,
         luma_ts,
         None,
+        unit.cross_comp_pred_cb.is_some() || unit.cross_comp_pred_cr.is_some(),
     )?;
 
     // Chroma blocks. For 4:2:0 / 4:2:2 the chroma transform block sits at
@@ -2789,7 +2971,7 @@ fn reconstruct_chroma_blocks(
         } else {
             None
         };
-        let levels = block.map(|rb| rb.levels.as_slice());
+        let levels = block;
         let ts = block.is_some_and(|rb| rb.transform_skip);
         reconstruct_intra_block(
             pic,
@@ -2807,6 +2989,7 @@ fn reconstruct_chroma_blocks(
             transquant_bypass,
             ts,
             ccp,
+            false,
         )?;
     }
     Ok(())

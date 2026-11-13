@@ -338,6 +338,7 @@ impl BufferingPeriodSei {
     /// # Errors
     /// [`SeiError::Bit`] when the body is shorter than the
     /// context-implied layout.
+    #[cold]
     pub fn parse(
         body: &[u8],
         hrd: &crate::hrd::HrdCommonInfo,
@@ -439,6 +440,7 @@ impl PicTimingSei {
     /// # Errors
     /// [`SeiError::Bit`] when the body is shorter than the
     /// context-implied layout.
+    #[cold]
     pub fn parse(
         body: &[u8],
         hrd: &crate::hrd::HrdCommonInfo,
@@ -510,6 +512,7 @@ impl SeiMessage {
     /// `rbsp`, dispatching the payload per §D.2 against `nal_type`.
     /// `cursor` is advanced to the byte immediately after this
     /// message's payload (i.e. past `payloadSize` bytes).
+    #[cold]
     pub fn parse(rbsp: &[u8], cursor: &mut usize, nal_type: SeiNalType) -> Result<Self, SeiError> {
         let payload_type = read_extensible_byte_run(rbsp, cursor)?;
         let payload_size = read_extensible_byte_run(rbsp, cursor)? as usize;
@@ -787,6 +790,7 @@ fn decode_user_data_registered(body: &[u8]) -> UserDataRegisteredItuTT35 {
 /// remain are the `rbsp_trailing_bits()` (a single `0x80` byte, or a
 /// `0x80` followed by zero padding). A buffer of all-zero / empty tail
 /// is also treated as the end of messages.
+#[cold]
 pub fn parse_sei_rbsp(rbsp: &[u8], nal_type: SeiNalType) -> Result<Vec<SeiMessage>, SeiError> {
     let mut messages = Vec::new();
     let mut cursor = 0usize;

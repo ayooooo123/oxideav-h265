@@ -1361,7 +1361,7 @@ impl SequenceDecoder {
             }
         }
         // ---- §7.3.8 CABAC decode + §8.4/§8.5 reconstruction, CTU by CTU ----
-        let workers = self.threads.max(1);
+        let workers = if cfg!(target_arch = "wasm32") { 1 } else { self.threads.max(1) };
         let parallel = workers > 1 && !self.tolerant && !plan.multi_layer;
         let wavefront_plan = parallel
             .then(|| wavefront::WavefrontPlan::build(segs, sps, pps, &geom))

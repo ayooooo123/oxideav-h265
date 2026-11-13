@@ -386,7 +386,12 @@ fn mark_nonzero_luma(
                 && unit
                     .residual_luma
                     .as_ref()
-                    .is_some_and(|rb| rb.levels.iter().any(|&l| l != 0));
+                    .is_some_and(|rb| {
+                        let last = rb.last_sig_coeff_y as usize * rb.size()
+                            + rb.last_sig_coeff_x as usize;
+                        rb.levels.get(last).is_some_and(|&l| l != 0)
+                            || rb.levels.iter().any(|&l| l != 0)
+                    });
             if has_coeff {
                 field.mark_nonzero_coeff(x0, y0, n, n);
             }

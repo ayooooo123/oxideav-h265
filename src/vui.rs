@@ -290,6 +290,7 @@ impl VuiParameters {
     /// `maxNumSubLayersMinus1` argument to the nested §E.2.3
     /// `hrd_parameters( 1, sps_max_sub_layers_minus1 )` call. On
     /// success the reader is advanced past the structure.
+    #[cold]
     pub fn parse(br: &mut BitReader<'_>, sps_max_sub_layers_minus1: u8) -> Result<Self, VuiError> {
         let aspect_ratio_info_present_flag = br.u1()? != 0;
         let mut aspect_ratio_idc = 0u8;

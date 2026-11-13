@@ -117,7 +117,7 @@ use crate::binarization::{
     signed_level_from_sign_flag, Greater1State,
 };
 use crate::cabac::{CabacEngine, CabacError, ContextModel};
-use crate::scan::{scan_order_table, scan_position_table, ScanIdx, ScanOrderError};
+use crate::scan::{residual_scan_order, residual_scan_position, ScanIdx, ScanOrderError};
 
 // ---------------------------------------------------------------------
 // Context banks
@@ -296,6 +296,21 @@ pub trait ResidualBinSource {
     /// bank-relative `ctx_inc` derived per §9.3.4.2.
     fn decision(&mut self, element: ResidualElement, ctx_inc: u32) -> Result<u8, CabacError>;
 
+    /// Statically selected bank for the production residual loop.
+    #[inline(always)]
+    fn decision_for<const BANK: u8>(&mut self, ctx_inc: u32) -> Result<u8, CabacError> {
+        let element = match BANK {
+            0 => ResidualElement::LastSigCoeffXPrefix,
+            1 => ResidualElement::LastSigCoeffYPrefix,
+            2 => ResidualElement::CodedSubBlockFlag,
+            3 => ResidualElement::SigCoeffFlag,
+            4 => ResidualElement::CoeffAbsLevelGreater1Flag,
+            5 => ResidualElement::CoeffAbsLevelGreater2Flag,
+            _ => unreachable!(),
+        };
+        self.decision(element, ctx_inc)
+    }
+
     /// Decode one bypass-coded bin (§9.3.4.3.4).
     fn bypass(&mut self) -> Result<u8, CabacError>;
 
@@ -341,6 +356,21 @@ pub struct EngineResidualBinSource<'e, 'a, 'c> {
 }
 
 impl ResidualBinSource for EngineResidualBinSource<'_, '_, '_> {
+    #[inline(always)]
+    fn decision_for<const BANK: u8>(&mut self, ctx_inc: u32) -> Result<u8, CabacError> {
+        let ctx = match BANK {
+            0 => &mut self.contexts.last_sig_coeff_x_prefix[ctx_inc as usize],
+            1 => &mut self.contexts.last_sig_coeff_y_prefix[ctx_inc as usize],
+            2 => &mut self.contexts.coded_sub_block_flag[ctx_inc as usize],
+            3 => &mut self.contexts.sig_coeff_flag[ctx_inc as usize],
+            4 => &mut self.contexts.coeff_abs_level_greater1_flag[ctx_inc as usize],
+            5 => &mut self.contexts.coeff_abs_level_greater2_flag[ctx_inc as usize],
+            _ => unreachable!(),
+        };
+        self.engine.decode_decision(ctx)
+    }
+
+    #[inline(always)]
     fn decision(&mut self, element: ResidualElement, ctx_inc: u32) -> Result<u8, CabacError> {
         let bank: &mut [ContextModel] = match element {
             ResidualElement::LastSigCoeffXPrefix => &mut self.contexts.last_sig_coeff_x_prefix,
@@ -360,10 +390,12 @@ impl ResidualBinSource for EngineResidualBinSource<'_, '_, '_> {
         self.engine.decode_decision(&mut bank[ctx_inc as usize])
     }
 
+    #[inline(always)]
     fn bypass(&mut self) -> Result<u8, CabacError> {
         self.engine.decode_bypass()
     }
 
+    #[inline(always)]
     fn bypass_bits(&mut self, n: u8) -> Result<u32, CabacError> {
         self.engine.decode_bypass_bits(n)
     }
@@ -432,6 +464,118 @@ pub struct ResidualCodingParams {
     pub rice_stat_transform_skip: bool,
 }
 
+std::thread_local! {
+    static LEVEL_POOL: std::cell::RefCell<[Vec<Vec<i32>>; 3]> = const {
+        std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()])
+    };
+}
+
+/// Zero-alloc inline storage for 4×4 transform blocks (the majority of HEVC TUs)
+/// and thread-local pooled `Vec<i32>` storage for 8×8 / 16×16 / 32×32 blocks.
+#[derive(Debug)]
+pub enum CoeffLevels {
+    /// 4×4 transform block (`16` coefficients, zero heap allocations).
+    Inline16([i32; 16]),
+    /// 8×8, 16×16, or 32×32 transform block backed by a recycled buffer.
+    Pooled(Vec<i32>),
+}
+
+impl CoeffLevels {
+    #[inline(always)]
+    pub fn zeroed(log2: u32) -> Self {
+        if log2 == 2 {
+            return Self::Inline16([0; 16]);
+        }
+        let n = 1usize << (log2 * 2);
+        let bucket = (log2 as usize).saturating_sub(3).min(2);
+        let mut v = LEVEL_POOL
+            .with(|p| p.borrow_mut()[bucket].pop())
+            .unwrap_or_else(|| vec![0i32; n]);
+        if v.len() != n {
+            v.resize(n, 0);
+        }
+        v.fill(0);
+        Self::Pooled(v)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn as_slice(&self) -> &[i32] {
+        match self {
+            Self::Inline16(a) => a,
+            Self::Pooled(v) => v,
+        }
+    }
+}
+
+impl Clone for CoeffLevels {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline16(a) => Self::Inline16(*a),
+            Self::Pooled(v) => Self::Pooled(v.clone()),
+        }
+    }
+}
+
+impl Drop for CoeffLevels {
+    fn drop(&mut self) {
+        if let Self::Pooled(v) = self {
+            let buf = core::mem::take(v);
+            let bucket = match buf.capacity() {
+                64 => Some(0),
+                256 => Some(1),
+                1024 => Some(2),
+                _ => None,
+            };
+            if let Some(b) = bucket {
+                let _ = LEVEL_POOL.try_with(|p| {
+                    let mut pools = p.borrow_mut();
+                    if pools[b].len() < 64 {
+                        pools[b].push(buf);
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl core::ops::Deref for CoeffLevels {
+    type Target = [i32];
+    #[inline(always)]
+    fn deref(&self) -> &[i32] {
+        self.as_slice()
+    }
+}
+
+impl core::ops::DerefMut for CoeffLevels {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [i32] {
+        match self {
+            Self::Inline16(a) => a,
+            Self::Pooled(v) => v,
+        }
+    }
+}
+
+impl PartialEq for CoeffLevels {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for CoeffLevels {}
+
+impl PartialEq<Vec<i32>> for CoeffLevels {
+    fn eq(&self, other: &Vec<i32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[i32]> for CoeffLevels {
+    fn eq(&self, other: &[i32]) -> bool {
+        self.as_slice() == other
+    }
+}
+
 /// The reconstructed coefficient array of one transform block —
 /// §7.3.8.11 `TransCoeffLevel[ x0 ][ y0 ][ cIdx ][ ][ ]` with the
 /// `( x0, y0, cIdx )` indices fixed by the invocation.
@@ -448,8 +592,7 @@ pub struct ResidualBlock {
     /// Row-major `TransCoeffLevel[ yC ][ xC ]`, length
     /// `(1 << log2_trafo_size)²`. Positions past the last
     /// significant coefficient and in uncoded sub-blocks are 0.
-    pub levels: Vec<i32>,
-    /// `transform_skip_flag[ x0 ][ y0 ][ cIdx ]` (§7.3.8.11) — decoded
+    pub levels: CoeffLevels,
     /// by the transform-unit driver before this block's coefficients;
     /// `false` when the §7.3.8.11 presence gate did not fire.
     pub transform_skip: bool,
@@ -585,18 +728,17 @@ pub fn residual_coding_scan_idx(
 
 /// Decode one `last_sig_coeff_*_{prefix,suffix}` pair through the bin
 /// source and return the §7.4.9.11 derived position (eqs. 7-74..7-77).
-fn read_last_sig_prefix<B: ResidualBinSource>(
+fn read_last_sig_prefix<B: ResidualBinSource, const BANK: u8>(
     bins: &mut B,
     log2_trafo_size: u32,
     is_chroma: bool,
-    element: ResidualElement,
 ) -> Result<u32, ResidualCodingError> {
     let c_max = last_sig_coeff_prefix_cmax(log2_trafo_size);
     let (ctx_offset, ctx_shift) =
         last_sig_coeff_prefix_ctx_offset_shift(log2_trafo_size, is_chroma);
     let (prefix, _is_escape) = read_truncated_rice_prefix(c_max, |bin_idx| {
         let ctx_inc = last_sig_coeff_prefix_ctx_inc(bin_idx, ctx_offset, ctx_shift);
-        bins.decision(element, ctx_inc)
+        bins.decision_for::<BANK>(ctx_inc)
     })?;
     Ok(prefix)
 }
@@ -642,9 +784,9 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
     // §7.3.8.11 bin order: BOTH context-coded prefixes come first, then
     // the two conditional bypass suffixes (x, then y).
     let prefix_x =
-        read_last_sig_prefix(bins, log2, is_chroma, ResidualElement::LastSigCoeffXPrefix)?;
+        read_last_sig_prefix::<B, 0>(bins, log2, is_chroma)?;
     let prefix_y =
-        read_last_sig_prefix(bins, log2, is_chroma, ResidualElement::LastSigCoeffYPrefix)?;
+        read_last_sig_prefix::<B, 1>(bins, log2, is_chroma)?;
     let wire_x = read_last_sig_suffix(bins, prefix_x)?;
     let wire_y = read_last_sig_suffix(bins, prefix_y)?;
     let (last_x, last_y) = if params.scan_idx == ScanIdx::Vertical {
@@ -655,8 +797,8 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
 
     // §6.5 scan tables: the 4x4 in-sub-block scan and the sub-block
     // scan over the (1 << (log2 - 2))² grid.
-    let pos_scan = scan_order_table(2, params.scan_idx)?;
-    let sub_scan = scan_order_table((log2 - 2) as u8, params.scan_idx)?;
+    let pos_scan = residual_scan_order(2, params.scan_idx);
+    let sub_scan = residual_scan_order((log2 - 2) as u8, params.scan_idx);
     let num_sb_1d = 1usize << (log2 - 2);
     let size = 1usize << log2;
 
@@ -666,12 +808,12 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
     // inside the TB (the §9.3.4.2.3 cMax bounds the prefix).
     let (lx, ly) = (last_x as usize, last_y as usize);
     assert!(lx < size && ly < size, "last-sig position outside the TB");
-    let sub_position = scan_position_table((log2 - 2) as u8, params.scan_idx)?;
-    let cell_position = scan_position_table(2, params.scan_idx)?;
+    let sub_position = residual_scan_position((log2 - 2) as u8, params.scan_idx);
+    let cell_position = residual_scan_position(2, params.scan_idx);
     let last_sub_block = i32::from(sub_position[(ly >> 2) * num_sb_1d + (lx >> 2)]);
     let last_scan_pos = i32::from(cell_position[(ly & 3) * 4 + (lx & 3)]);
 
-    let mut levels = vec![0i32; size * size];
+    let mut levels = CoeffLevels::zeroed(log2);
     // coded_sub_block_flag[ xS ][ yS ] grid, row-major by yS (at most
     // 8 × 8 sub-blocks for a 32 × 32 TB).
     let mut csbf = [0u8; 64];
@@ -705,13 +847,16 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
             let below = csbf_at(&csbf, xs as usize, ys as usize + 1);
             let ctx_inc =
                 coded_sub_block_flag_ctx_inc_with_edge(is_chroma, xs, ys, log2, right, below);
-            let bin = bins.decision(ResidualElement::CodedSubBlockFlag, ctx_inc)?;
+            let bin = bins.decision_for::<2>(ctx_inc)?;
             infer_sb_dc_sig = true;
             bin
         } else {
             1
         };
         csbf[ys as usize * num_sb_1d + xs as usize] = sb_coded;
+        if sb_coded == 0 {
+            continue;
+        }
 
         // sig_coeff_flag pass. `sig[n]` is indexed by the in-sub-block
         // scan position n.
@@ -751,7 +896,7 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
                     general.sig_ctx(xp, yp)
                 };
                 let ctx_inc = sig_coeff_flag_ctx_inc_from_sig_ctx(sig_ctx, is_chroma);
-                let bin = bins.decision(ResidualElement::SigCoeffFlag, ctx_inc)?;
+                let bin = bins.decision_for::<3>(ctx_inc)?;
                 sig[n as usize] = bin;
                 if bin == 1 {
                     infer_sb_dc_sig = false;
@@ -788,7 +933,7 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
                         entered_subblock = true;
                     }
                     let ctx_inc = g1_state.current_ctx_inc(is_chroma);
-                    let bin = bins.decision(ResidualElement::CoeffAbsLevelGreater1Flag, ctx_inc)?;
+                    let bin = bins.decision_for::<4>(ctx_inc)?;
                     g1_state.on_coeff_abs_level_greater1_flag(bin);
                     last_g1_bin = bin;
                     g1[n] = bin;
@@ -819,7 +964,7 @@ pub fn decode_residual_coding_with<B: ResidualBinSource>(
         let mut g2 = [0u8; 16];
         if last_greater1_scan_pos != -1 {
             let ctx_inc = coeff_abs_level_greater2_flag_ctx_inc(g1_state.ctx_set(), is_chroma);
-            let bin = bins.decision(ResidualElement::CoeffAbsLevelGreater2Flag, ctx_inc)?;
+            let bin = bins.decision_for::<5>(ctx_inc)?;
             g2[last_greater1_scan_pos as usize] = bin;
             if bin == 1 {
                 escape_data_present = true;
@@ -1049,6 +1194,7 @@ pub fn decode_residual_coding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::scan_order_table;
     use crate::bitreader::BitReader;
     use std::collections::VecDeque;
 

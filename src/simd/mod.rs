@@ -12,7 +12,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 mod aarch64;
-
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(unsafe_code)]
+mod wasm32;
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Run the architecture kernels (`true`, the default) or the portable
@@ -23,9 +25,11 @@ pub fn set_enabled(on: bool) {
 
 /// `true` when the architecture kernels run.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn enabled() -> bool {
-    cfg!(target_arch = "aarch64") && ENABLED.load(Ordering::Relaxed)
+    (cfg!(target_arch = "aarch64")
+        || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
+        && ENABLED.load(Ordering::Relaxed)
 }
 
 /// 16-bit filter inputs: samples of at most 15 bits (`u16`, read as the
@@ -39,11 +43,13 @@ impl In16 for i16 {}
 /// The output lanes of [`interp_pass`].
 #[cfg(target_arch = "aarch64")]
 pub(crate) trait PassOut: aarch64::NeonOut {}
-
-/// The output lanes of [`interp_pass`].
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) trait PassOut: wasm32::WasmOut {}
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 pub(crate) trait PassOut: Copy {}
-
 impl PassOut for i16 {}
 
 impl PassOut for i32 {}
@@ -59,7 +65,7 @@ impl PassOut for i32 {}
 /// that is not a multiple of 4, or an input past the end of `src`); the
 /// caller then runs the portable pass.
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 pub(crate) fn interp_pass<S: In16, D: PassOut, const TAPS: usize>(
     src: &[S],
     src_stride: usize,
@@ -74,6 +80,10 @@ pub(crate) fn interp_pass<S: In16, D: PassOut, const TAPS: usize>(
     if enabled() {
         return aarch64::filter16(src, src_stride, step, k, acc16, shift, w, dst);
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::filter16(src, src_stride, step, k, acc16, shift, w, dst);
+    }
     let _ = (src, src_stride, step, k, acc16, shift, w, dst);
     false
 }
@@ -85,7 +95,7 @@ pub(crate) fn interp_pass<S: In16, D: PassOut, const TAPS: usize>(
 /// Returns how many leading samples it wrote: all of `span`, or none when
 /// the kernel does not run (spans shorter than 8 included); the caller
 /// finishes the rest.
-#[inline]
+#[inline(always)]
 pub(crate) fn sao_edge(
     span: &mut [u16],
     cur: &[u16],
@@ -97,6 +107,10 @@ pub(crate) fn sao_edge(
     #[cfg(target_arch = "aarch64")]
     if enabled() {
         return aarch64::sao_edge(span, cur, a, b, by_edge, max);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::sao_edge(span, cur, a, b, by_edge, max);
     }
     let _ = (span, cur, a, b, by_edge, max);
     0
@@ -120,6 +134,10 @@ pub(crate) fn sao_band(
     if enabled() {
         return aarch64::sao_band(span, cur, band_shift, bands, off, max);
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::sao_band(span, cur, band_shift, bands, off, max);
+    }
     let _ = (span, cur, band_shift, bands, off, max);
     0
 }
@@ -142,6 +160,10 @@ pub(crate) fn pred_default_row(
     #[cfg(target_arch = "aarch64")]
     if enabled() {
         return aarch64::pred_default_row(out, p0, p1, shift, offset, max);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::pred_default_row(out, p0, p1, shift, offset, max);
     }
     let _ = (out, p0, p1, shift, offset, max);
     false
@@ -171,7 +193,25 @@ pub(crate) fn luma_edge(
     if enabled() {
         return aarch64::luma_edge(samples, q00, stride, vertical, decision, tc, max);
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::luma_edge(samples, q00, stride, vertical, decision, tc, max);
+    }
     let _ = (samples, q00, stride, vertical, decision, tc, max);
+    false
+}
+
+#[inline]
+pub(crate) fn add_residual_row(dst: &mut [u16], res: &[i32], max: i32) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if enabled() {
+        return aarch64::add_residual_row(dst, res, max);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if enabled() {
+        return wasm32::add_residual_row(dst, res, max);
+    }
+    let _ = (dst, res, max);
     false
 }
 

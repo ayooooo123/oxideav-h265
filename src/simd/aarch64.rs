@@ -7,11 +7,12 @@ use super::In16;
 use core::arch::aarch64::{
     int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x16x4_t, vabsq_s32,
     vaddq_s16, vaddq_s32, vaddq_u16, vbslq_s32, vcgtq_s16, vcltq_s16, vcltq_s32, vcombine_s16,
-    vcombine_u16, vdup_n_s16, vdup_n_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vget_high_u16,
+    vcombine_u16, vdup_n_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vget_high_u16,
     vget_low_s16, vget_low_u16, vld1_s16, vld1_u16, vld1q_s16, vld1q_s32, vld1q_u16, vld1q_u8,
     vmaxq_s16, vmaxq_s32, vmin_u16, vminq_s16, vminq_s32, vmla_n_s16, vmlal_high_n_s16,
     vmlal_n_s16, vmlaq_n_s16, vmovl_high_s16, vmovl_s16, vmovl_u16, vmovn_s32, vmovn_u32,
-    vmulq_n_s32, vorrq_u16, vqmovun_s32, vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_s16_u16,
+    vmul_n_s16, vmull_high_n_s16, vmull_n_s16, vmulq_n_s16, vmulq_n_s32, vorrq_u16, vqmovun_s32,
+    vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_s16_u16,
     vreinterpretq_s16_u8, vreinterpretq_s32_u32, vreinterpretq_u16_s16, vreinterpretq_u16_u32,
     vreinterpretq_u32_s32, vreinterpretq_u32_u16, vreinterpretq_u8_u16, vshlq_n_u16, vshlq_s32,
     vshlq_u16, vshrq_n_s32, vst1_s16, vst1_u16, vst1q_s16, vst1q_s32, vst1q_u16, vsubq_s16,
@@ -135,27 +136,39 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
     let dst = dst.as_mut_ptr();
     // SAFETY: NEON is part of the AArch64 baseline; no memory is touched.
     let shift = unsafe { vdupq_n_s32(-(shift as i32)) };
+    let bi8 = TAPS == 8 && k[0] == 0 && k[1] == 0 && k[2] == 0 && k[5] == 0 && k[6] == 0 && k[7] == 0;
     for y in 0..h {
         let row = y * src_stride;
         let out = y * w;
         let mut x = 0;
         while x + 8 <= w {
-            // SAFETY: tap `t` reads `src[ row + t·step + x .. + 8 ]`, whose
-            // last index is at most `last < src.len()` (`x + 8 <= w`, `t <
-            // TAPS`, `y < h`); `u16` and `i16` share size and alignment.
-            // The store writes `dst[ out + x .. + 8 ]` within `h · w ==
-            // dst.len()`.
             unsafe {
                 let base = src.add(row + x);
                 if acc16 {
-                    let mut acc = vdupq_n_s16(0);
-                    for (t, &c) in k.iter().enumerate() {
-                        acc = vmlaq_n_s16(acc, vld1q_s16(base.add(t * step)), c);
-                    }
+                    let acc = if bi8 {
+                        let v3 = vld1q_s16(base.add(3 * step));
+                        let v4 = vld1q_s16(base.add(4 * step));
+                        vmlaq_n_s16(vmulq_n_s16(v3, k[3]), v4, k[4])
+                    } else {
+                        let mut a = vmulq_n_s16(vld1q_s16(base), k[0]);
+                        for t in 1..TAPS {
+                            a = vmlaq_n_s16(a, vld1q_s16(base.add(t * step)), k[t]);
+                        }
+                        a
+                    };
                     D::put8_16(dst.add(out + x), acc);
+                } else if bi8 {
+                    let v3 = vld1q_s16(base.add(3 * step));
+                    let v4 = vld1q_s16(base.add(4 * step));
+                    let lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(v3), k[3]), vget_low_s16(v4), k[4]);
+                    let hi = vmlal_high_n_s16(vmull_high_n_s16(v3, k[3]), v4, k[4]);
+                    D::put8(dst.add(out + x), vshlq_s32(lo, shift), vshlq_s32(hi, shift));
                 } else {
-                    let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
-                    for (t, &c) in k.iter().enumerate() {
+                    let v0 = vld1q_s16(base);
+                    let mut lo = vmull_n_s16(vget_low_s16(v0), k[0]);
+                    let mut hi = vmull_high_n_s16(v0, k[0]);
+                    for t in 1..TAPS {
+                        let c = k[t];
                         let v = vld1q_s16(base.add(t * step));
                         lo = vmlal_n_s16(lo, vget_low_s16(v), c);
                         hi = vmlal_high_n_s16(hi, v, c);
@@ -166,20 +179,18 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
             x += 8;
         }
         if x < w {
-            // SAFETY: as above for the final four columns (`w` is a
-            // multiple of 4, so `x + 4 == w`).
             unsafe {
                 let base = src.add(row + x);
                 if acc16 {
-                    let mut acc = vdup_n_s16(0);
-                    for (t, &c) in k.iter().enumerate() {
-                        acc = vmla_n_s16(acc, vld1_s16(base.add(t * step)), c);
+                    let mut acc = vmul_n_s16(vld1_s16(base), k[0]);
+                    for t in 1..TAPS {
+                        acc = vmla_n_s16(acc, vld1_s16(base.add(t * step)), k[t]);
                     }
                     D::put4_16(dst.add(out + x), acc);
                 } else {
-                    let mut acc = vdupq_n_s32(0);
-                    for (t, &c) in k.iter().enumerate() {
-                        acc = vmlal_n_s16(acc, vld1_s16(base.add(t * step)), c);
+                    let mut acc = vmull_n_s16(vld1_s16(base), k[0]);
+                    for t in 1..TAPS {
+                        acc = vmlal_n_s16(acc, vld1_s16(base.add(t * step)), k[t]);
                     }
                     D::put4(dst.add(out + x), vshlq_s32(acc, shift));
                 }
@@ -383,6 +394,36 @@ pub(super) fn pred_default_row(
         }
         if i < n {
             vst1_u16(dst.add(n - 4), four(n - 4));
+        }
+    }
+    true
+}
+
+/// NEON fast path for `dst[i] = (dst[i] + res[i]).clamp(0, max) as u16`.
+pub(super) fn add_residual_row(dst: &mut [u16], res: &[i32], max: i32) -> bool {
+    let n = dst.len();
+    if n < 4 || res.len() < n || !(0..=0xffff).contains(&max) {
+        return false;
+    }
+    let (dp, rp) = (dst.as_mut_ptr(), res.as_ptr());
+    unsafe {
+        let top = vdup_n_u16(max as u16);
+        let four = |i: usize| -> uint16x4_t {
+            let cur = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dp.add(i))));
+            let sum = vaddq_s32(cur, vld1q_s32(rp.add(i)));
+            vmin_u16(vqmovun_s32(sum), top)
+        };
+        let mut i = 0;
+        while i + 8 <= n {
+            vst1q_u16(dp.add(i), vcombine_u16(four(i), four(i + 4)));
+            i += 8;
+        }
+        if i + 4 <= n {
+            vst1_u16(dp.add(i), four(i));
+            i += 4;
+        }
+        if i < n {
+            vst1_u16(dp.add(n - 4), four(n - 4));
         }
     }
     true

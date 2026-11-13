@@ -385,7 +385,7 @@ impl<'a> CabacEngine<'a> {
     /// bin against the supplied context variable `ctx`, mutating it
     /// per the §9.3.4.3.2.2 state-transition process. Returns the
     /// decoded bin value (0 or 1).
-    #[inline]
+    #[inline(always)]
     pub fn decode_decision(&mut self, ctx: &mut ContextModel) -> Result<u8, CabacError> {
         // Step 1 (equations 9-64, 9-65): the LPS sub-range. pStateIdx
         // stays within 0..=63 (Table 9-53), so the mask only drops a
@@ -396,36 +396,29 @@ impl<'a> CabacEngine<'a> {
 
         // Step 2: subtract the LPS range; compare ivlOffset.
         self.ivl_curr_range -= ivl_lps_range;
-        let bin_val;
-        if self.ivl_offset >= self.ivl_curr_range {
-            // LPS path.
-            bin_val = 1 - ctx.val_mps;
+        if self.ivl_offset < self.ivl_curr_range {
+            ctx.p_state_idx = TRANS_IDX_MPS[state];
+            if self.ivl_curr_range < 256 {
+                self.renorm()?;
+            }
+            Ok(ctx.val_mps)
+        } else {
+            let bin_val = 1 - ctx.val_mps;
             self.ivl_offset -= self.ivl_curr_range;
             self.ivl_curr_range = ivl_lps_range;
-        } else {
-            // MPS path.
-            bin_val = ctx.val_mps;
-        }
-
-        // §9.3.4.3.2.2 state transition (equation 9-66).
-        if bin_val == ctx.val_mps {
-            ctx.p_state_idx = TRANS_IDX_MPS[state];
-        } else {
             if state == 0 {
                 ctx.val_mps = 1 - ctx.val_mps;
             }
             ctx.p_state_idx = TRANS_IDX_LPS[state];
+            self.renorm()?;
+            Ok(bin_val)
         }
-
-        // §9.3.4.3.3 renormalization.
-        self.renorm()?;
-        Ok(bin_val)
     }
 
     /// §9.3.4.3.4 — DecodeBypass: decode one equal-probability bin.
     /// Doubles `ivlOffset` (shifting in one fresh bit), then compares
     /// against `ivlCurrRange`. Returns the decoded bin (0 or 1).
-    #[inline]
+    #[inline(always)]
     pub fn decode_bypass(&mut self) -> Result<u8, CabacError> {
         let bit = self.reader.short(1)? as u16;
         self.ivl_offset = (self.ivl_offset << 1) | bit;
@@ -441,7 +434,18 @@ impl<'a> CabacEngine<'a> {
     /// MSB-first and accumulate them into an integer (`n` in 0..=32).
     /// This is the common pattern for fixed-length bypass-coded fields.
     /// `n == 0` returns 0 and consumes nothing.
+    #[inline(always)]
     pub fn decode_bypass_bits(&mut self, n: u8) -> Result<u32, CabacError> {
+        if self.ivl_curr_range == 256
+            && self.ivl_offset < 256
+            && (1..=16).contains(&n)
+            && self.reader.bits_left() >= usize::from(n)
+        {
+            let bits = self.reader.short(u32::from(n))?;
+            let offset = (u32::from(self.ivl_offset) << n) | bits;
+            self.ivl_offset = (offset & 255) as u16;
+            return Ok(offset >> 8);
+        }
         let mut value: u32 = 0;
         for _ in 0..n {
             value = (value << 1) | (self.decode_bypass()? as u32);
@@ -455,6 +459,7 @@ impl<'a> CabacEngine<'a> {
     /// `ivlCurrRange` by 2; if `ivlOffset >= ivlCurrRange` the result
     /// is 1 (no renormalization, decoding is terminated), otherwise the
     /// result is 0 and renormalization is applied.
+    #[inline(always)]
     pub fn decode_terminate(&mut self) -> Result<u8, CabacError> {
         self.ivl_curr_range -= 2;
         if self.ivl_offset >= self.ivl_curr_range {
@@ -696,6 +701,31 @@ mod tests {
         let mut eng = CabacEngine::new(BitReader::new(&buf)).unwrap();
         assert_eq!(eng.decode_bypass_bits(0).unwrap(), 0);
         assert_eq!(eng.bit_pos(), 9);
+    }
+
+    #[test]
+    fn aligned_bypass_bits_match_single_bins() {
+        for len in [4, 16] {
+            let buf = [0x5a, 0xd3, 0x71, 0x9e, 0x42, 0xa5, 0xff, 0x00,
+                0xb6, 0x39, 0x82, 0x17, 0xc4, 0x6d, 0xe0, 0x53];
+            for offset in [0, 1, 127, 255, 256, 509] {
+                for n in 0..=16 {
+                    let mut bulk = CabacEngine::new(BitReader::new(&buf[..len])).unwrap();
+                    let mut single = CabacEngine::new(BitReader::new(&buf[..len])).unwrap();
+                    bulk.align();
+                    single.align();
+                    bulk.ivl_offset = offset;
+                    single.ivl_offset = offset;
+                    let mut expected = 0;
+                    for _ in 0..n {
+                        expected = (expected << 1) | u32::from(single.decode_bypass().unwrap());
+                    }
+                    assert_eq!(bulk.decode_bypass_bits(n).unwrap(), expected);
+                    assert_eq!(bulk.ivl_offset(), single.ivl_offset());
+                    assert_eq!(bulk.bit_pos(), single.bit_pos());
+                }
+            }
+        }
     }
 
     // --- §9.3.4.3.5 terminate ---

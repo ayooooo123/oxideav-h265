@@ -203,12 +203,34 @@ pub fn scale_coefficients(
     extended_precision: bool,
     scaling: Option<&ScalingFactorMatrix>,
 ) -> Result<Vec<i32>, TransformError> {
-    let scaler = Scaler::new(levels, n_tbs, q_p, bit_depth, extended_precision, scaling)?;
-    let mut d = vec![0i32; n_tbs * n_tbs];
-    for (idx, (&level, out)) in levels.iter().zip(&mut d).enumerate() {
-        *out = scaler.scale(level, idx % n_tbs, idx / n_tbs);
-    }
+    let mut d = vec![0i32; n_tbs.saturating_mul(n_tbs).min(1024)];
+    scale_coefficients_into(levels, n_tbs, q_p, bit_depth, extended_precision, scaling, (n_tbs, n_tbs), &mut d)?;
     Ok(d)
+}
+
+/// Scale a validated support rectangle into caller-owned storage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scale_coefficients_into(
+    levels: &[i32],
+    n_tbs: usize,
+    q_p: u32,
+    bit_depth: u8,
+    extended_precision: bool,
+    scaling: Option<&ScalingFactorMatrix>,
+    (cols, rows): (usize, usize),
+    out: &mut [i32],
+) -> Result<(), TransformError> {
+    let scaler = Scaler::new(levels, n_tbs, q_p, bit_depth, extended_precision, scaling)?;
+    if out.len() != n_tbs * n_tbs {
+        return Err(TransformError::LengthMismatch { expected: n_tbs * n_tbs, got: out.len() });
+    }
+    out.fill(0);
+    for y in 0..rows {
+        for x in 0..cols {
+            out[y * n_tbs + x] = scaler.scale(levels[y * n_tbs + x], x, y);
+        }
+    }
+    Ok(())
 }
 
 /// The §8.6.3 scaling of one transform block's levels (equation 8-309),
@@ -293,18 +315,12 @@ impl<'a> Scaler<'a> {
         })
     }
 
-    /// The scaled `levels` (`n` per row) of the first `rows` rows, written
-    /// row-major (`n` per row) into `d`: one contiguous run, so the scaling
-    /// vectorizes however narrow the non-zero columns are (the zero levels
-    /// right of them scale to zero).
-    fn scale_rows(&self, levels: &[i32], n: usize, rows: usize, d: &mut Vec<i32>) {
-        let levels = &levels[..rows * n];
-        d.clear();
+    /// Vectorized contiguous scaling of the first `rows` rows of `levels` into `d[..rows * n]`.
+    fn scale_rows(&self, levels: &[i32], n: usize, rows: usize, d: &mut [i32]) {
+        let len = rows * n;
+        let levels = &levels[..len];
+        let dst = &mut d[..len];
         if let Some(f) = self.flat_i32 {
-            // Equation 8-309 regrouped for a = level · 16 · levelScale:
-            // ( ( a << s ) + 2^(b−1) ) >> b is ( a + 2^(b−1−s) ) >> ( b − s )
-            // for s < b, and a << ( s − b ) otherwise (the added half
-            // never reaches the next integer).
             let (s, b) = (self.qp_div6 as i32, self.bd_shift);
             let (up, down, round) = if s < b {
                 (0, b - s, 1 << (b - 1 - s))
@@ -313,22 +329,18 @@ impl<'a> Scaler<'a> {
             };
             let (lo, hi) = (self.coeff_min as i32, self.coeff_max as i32);
             let mut wide = false;
-            d.extend(levels.iter().map(|&level| {
+            for (o, &level) in dst.iter_mut().zip(levels) {
                 wide |= level.unsigned_abs() > 1 << 15;
-                ((level.wrapping_mul(f) << up).wrapping_add(round) >> down).clamp(lo, hi)
-            }));
+                *o = ((level.wrapping_mul(f) << up).wrapping_add(round) >> down).clamp(lo, hi);
+            }
             if !wide {
                 return;
             }
-            // A level outside the conformant range: the exact form.
-            d.clear();
         }
-        for (y, row) in levels.chunks_exact(n).enumerate() {
-            d.extend(
-                row.iter()
-                    .enumerate()
-                    .map(|(x, &level)| self.scale(level, x, y)),
-            );
+        for (y, (row, out_row)) in levels.chunks_exact(n).zip(dst.chunks_exact_mut(n)).enumerate() {
+            for (x, (&level, o)) in row.iter().zip(out_row).enumerate() {
+                *o = self.scale(level, x, y);
+            }
         }
     }
 
@@ -340,6 +352,17 @@ impl<'a> Scaler<'a> {
         // product.
         if level == 0 {
             return 0;
+        }
+        if let Some(f) = self.flat_i32 {
+            if level.unsigned_abs() <= 1 << 15 {
+                let (s, b) = (self.qp_div6 as i32, self.bd_shift);
+                let value = if s < b {
+                    (level * f + (1 << (b - 1 - s))) >> (b - s)
+                } else {
+                    (level * f) << (s - b)
+                };
+                return value.clamp(self.coeff_min as i32, self.coeff_max as i32);
+            }
         }
         // §8.6.3 m[ x ][ y ]: flat 16 unless an explicit ScalingFactor
         // matrix is supplied (the caller folds the "transform_skip &&
@@ -595,45 +618,6 @@ fn extent_of<const N: usize>(block: &[i32]) -> Option<(usize, usize)> {
     Some((cols, rows))
 }
 
-thread_local! {
-    /// The scaled coefficients of [`scaled_inverse_transform`]'s extent.
-    static SCALED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
-}
-
-/// §8.6.3 scaling then §8.6.4 transformation of one block's levels, with
-/// the equation 8-299 `bdShift` round folded into the row pass. Only the
-/// rows of the non-zero extent of `levels` are scaled (a zero level
-/// scales to zero), and the transform skips the zero columns / rows
-/// beyond the extent.
-fn scaled_inverse_transform(
-    levels: &[i32],
-    n_tbs: usize,
-    scaler: &Scaler<'_>,
-    tr_type: bool,
-    precision: (u8, bool),
-    bd_shift: i32,
-) -> Vec<i32> {
-    let mut r = vec![0i32; n_tbs * n_tbs];
-    let Some((cols, rows)) = nonzero_extent(levels, n_tbs) else {
-        return r;
-    };
-    SCALED.with(|cell| {
-        with_cell_buffer(cell, |d| {
-            scaler.scale_rows(levels, n_tbs, rows, d);
-            inverse_transform_passes(
-                (d, n_tbs),
-                n_tbs,
-                tr_type,
-                precision,
-                (cols, rows),
-                bd_shift,
-                &mut r,
-            );
-        });
-    });
-    r
-}
-
 /// The arithmetic type of the two §8.6.4 passes: `i32` holds every
 /// intermediate when `extended_precision_processing_flag == 0` (inputs
 /// clipped to 16 bits, 32 products of magnitude ≤ 90 · 2^15 per sum),
@@ -728,10 +712,262 @@ fn inverse_transform_passes(
     let coeff = coeff_range(bit_depth, extended_precision);
     let source = (d, d_stride);
     if extended_precision {
-        transform_passes::<i64>(source, n_tbs, tr_type, coeff, extent, bd_shift, r);
-    } else {
-        transform_passes::<i32>(source, n_tbs, tr_type, coeff, extent, bd_shift, r);
+        extended_transform_passes(source, n_tbs, tr_type, coeff, extent, bd_shift, r);
+        return;
     }
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    if !tr_type && crate::simd::enabled() {
+        simd_dct_transform_passes(source, n_tbs, coeff, extent, bd_shift, r);
+        return;
+    }
+    transform_passes::<i32>(source, n_tbs, tr_type, coeff, extent, bd_shift, r);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+mod simd_lane {
+    use core::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct SimdI32x4(int32x4_t);
+
+    impl SimdI32x4 {
+        #[inline(always)]
+        pub(super) fn load_arr(a: [i32; 4]) -> Self {
+            Self(unsafe { vld1q_s32(a.as_ptr()) })
+        }
+        #[inline(always)]
+        pub(super) fn load_slice(s: &[i32]) -> Self {
+            debug_assert!(s.len() >= 4);
+            Self(unsafe { vld1q_s32(s.as_ptr()) })
+        }
+        #[inline(always)]
+        pub(super) fn store_arr(self) -> [i32; 4] {
+            let mut out = [0i32; 4];
+            unsafe { vst1q_s32(out.as_mut_ptr(), self.0) };
+            out
+        }
+        #[inline(always)]
+        pub(super) fn store_slice(self, dst: &mut [i32]) {
+            debug_assert!(dst.len() >= 4);
+            unsafe { vst1q_s32(dst.as_mut_ptr(), self.0) };
+        }
+        #[inline(always)]
+        pub(super) fn clip_col(self, cmin: i32, cmax: i32) -> Self {
+            unsafe {
+                let shifted = vshrq_n_s32::<7>(vaddq_s32(self.0, vdupq_n_s32(64)));
+                Self(vmaxq_s32(vdupq_n_s32(cmin), vminq_s32(vdupq_n_s32(cmax), shifted)))
+            }
+        }
+        #[inline(always)]
+        pub(super) fn finish_row(self, bd_shift: i32) -> [i32; 4] {
+            unsafe {
+                let round = vdupq_n_s32(1 << (bd_shift - 1));
+                let sh = vdupq_n_s32(-bd_shift);
+                Self(vshlq_s32(vaddq_s32(self.0, round), sh)).store_arr()
+            }
+        }
+    }
+
+    impl super::PassLane<i32> for SimdI32x4 {
+        #[inline(always)]
+        fn zero() -> Self {
+            Self(unsafe { vdupq_n_s32(0) })
+        }
+        #[inline(always)]
+        fn mac(self, m: i32, v: Self) -> Self {
+            Self(unsafe { vmlaq_n_s32(self.0, v.0, m) })
+        }
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            Self(unsafe { vaddq_s32(self.0, o.0) })
+        }
+        #[inline(always)]
+        fn sub(self, o: Self) -> Self {
+            Self(unsafe { vsubq_s32(self.0, o.0) })
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(unsafe_code)]
+mod simd_lane {
+    use core::arch::wasm32::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct SimdI32x4(v128);
+
+    impl SimdI32x4 {
+        #[inline(always)]
+        pub(super) fn load_arr(a: [i32; 4]) -> Self {
+            Self(i32x4(a[0], a[1], a[2], a[3]))
+        }
+        #[inline(always)]
+        pub(super) fn load_slice(s: &[i32]) -> Self {
+            debug_assert!(s.len() >= 4);
+            Self(unsafe { v128_load(s.as_ptr().cast()) })
+        }
+        #[inline(always)]
+        pub(super) fn store_arr(self) -> [i32; 4] {
+            let mut out = [0i32; 4];
+            unsafe { v128_store(out.as_mut_ptr().cast(), self.0) };
+            out
+        }
+        #[inline(always)]
+        pub(super) fn store_slice(self, dst: &mut [i32]) {
+            debug_assert!(dst.len() >= 4);
+            unsafe { v128_store(dst.as_mut_ptr().cast(), self.0) };
+        }
+        #[inline(always)]
+        pub(super) fn clip_col(self, cmin: i32, cmax: i32) -> Self {
+            let shifted = i32x4_shr(i32x4_add(self.0, i32x4_splat(64)), 7);
+            Self(i32x4_max(i32x4_splat(cmin), i32x4_min(i32x4_splat(cmax), shifted)))
+        }
+        #[inline(always)]
+        pub(super) fn finish_row(self, bd_shift: i32) -> [i32; 4] {
+            let round = i32x4_splat(1 << (bd_shift - 1));
+            Self(i32x4_shr(i32x4_add(self.0, round), bd_shift as u32)).store_arr()
+        }
+    }
+
+    impl super::PassLane<i32> for SimdI32x4 {
+        #[inline(always)]
+        fn zero() -> Self {
+            Self(i32x4_splat(0))
+        }
+        #[inline(always)]
+        fn mac(self, m: i32, v: Self) -> Self {
+            Self(i32x4_add(self.0, i32x4_mul(v.0, i32x4_splat(m))))
+        }
+        #[inline(always)]
+        fn add(self, o: Self) -> Self {
+            Self(i32x4_add(self.0, o.0))
+        }
+        #[inline(always)]
+        fn sub(self, o: Self) -> Self {
+            Self(i32x4_sub(self.0, o.0))
+        }
+    }
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+fn simd_dct_transform_passes(
+    source: (&[i32], usize),
+    n_tbs: usize,
+    coeff: (i32, i32),
+    extent: (usize, usize),
+    bd_shift: i32,
+    r: &mut [i32],
+) {
+    match n_tbs {
+        4 => simd_dct_passes_n::<4>(source, extent, coeff, bd_shift, r),
+        8 => simd_dct_passes_n::<8>(source, extent, coeff, bd_shift, r),
+        16 => simd_dct_passes_n::<16>(source, extent, coeff, bd_shift, r),
+        _ => simd_dct_passes_n::<32>(source, extent, coeff, bd_shift, r),
+    }
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[inline(always)]
+fn simd_dct_passes_n<const N: usize>(
+    (d, d_stride): (&[i32], usize),
+    (cols, rows): (usize, usize),
+    (cmin, cmax): (i32, i32),
+    bd_shift: i32,
+    r: &mut [i32],
+) {
+    use simd_lane::SimdI32x4;
+    let clip1 = |v: i32| ((v + 64) >> 7).clamp(cmin, cmax);
+    let round = 1i32 << (bd_shift - 1);
+    let finish1 = |v: i32| (v + round) >> bd_shift;
+
+    let mut g_buf = [0i32; 32 * 32];
+    let g = &mut g_buf[..N * cols];
+
+    if rows == 1 {
+        for (v, &x) in g[..cols].iter_mut().zip(&d[..cols]) {
+            *v = clip1(64 * x);
+        }
+        let first = &g[..cols];
+        let y = synthesis::<i32, i32, N>(|j| first[j], cols);
+        for (o, v) in r[..N].iter_mut().zip(y) {
+            *o = finish1(v);
+        }
+        for y_idx in 1..N {
+            r.copy_within(..N, y_idx * N);
+        }
+        return;
+    }
+
+    let mut x = 0;
+    while x + 4 <= cols {
+        let y = synthesis::<i32, SimdI32x4, N>(
+            |j| SimdI32x4::load_slice(&d[j * d_stride + x..]),
+            rows,
+        );
+        for (i, v) in y.into_iter().enumerate() {
+            v.clip_col(cmin, cmax).store_slice(&mut g[i * cols + x..]);
+        }
+        x += 4;
+    }
+    while x < cols {
+        let y = synthesis::<i32, i32, N>(|j| d[j * d_stride + x], rows);
+        for (i, v) in y.into_iter().enumerate() {
+            g[i * cols + x] = clip1(v);
+        }
+        x += 1;
+    }
+
+    if cols == 1 {
+        for (out, &v) in r.chunks_exact_mut(N).zip(&*g) {
+            out.fill(finish1(64 * v));
+        }
+        return;
+    }
+
+    // 4 rows at a time in 4-wide SIMD (`N` is always 4, 8, 16, or 32).
+    let mut ry = 0;
+    while ry < N {
+        let r0 = &g[ry * cols..(ry + 1) * cols];
+        let r1 = &g[(ry + 1) * cols..(ry + 2) * cols];
+        let r2 = &g[(ry + 2) * cols..(ry + 3) * cols];
+        let r3 = &g[(ry + 3) * cols..(ry + 4) * cols];
+        let y4 = synthesis::<i32, SimdI32x4, N>(
+            |j| SimdI32x4::load_arr([r0[j], r1[j], r2[j], r3[j]]),
+            cols,
+        );
+        for (col_idx, v) in y4.into_iter().enumerate() {
+            let [o0, o1, o2, o3] = v.finish_row(bd_shift);
+            r[ry * N + col_idx] = o0;
+            r[(ry + 1) * N + col_idx] = o1;
+            r[(ry + 2) * N + col_idx] = o2;
+            r[(ry + 3) * N + col_idx] = o3;
+        }
+        ry += 4;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn extended_transform_passes(
+    source: (&[i32], usize),
+    n_tbs: usize,
+    tr_type: bool,
+    coeff: (i32, i32),
+    extent: (usize, usize),
+    bd_shift: i32,
+    r: &mut [i32],
+) {
+    transform_passes::<i64>(source, n_tbs, tr_type, coeff, extent, bd_shift, r);
 }
 
 /// [`inverse_transform_passes`] with the accumulator type fixed.
@@ -1054,6 +1290,19 @@ pub fn residual_block(
     scaling: Option<&ScalingFactorMatrix>,
     params: BlockParams,
 ) -> Result<Vec<i32>, TransformError> {
+    let mut out = vec![0; params.n_tbs.saturating_mul(params.n_tbs).min(1024)];
+    residual_block_into(levels, scaling, params, None, &mut out)?;
+    Ok(out)
+}
+
+/// Caller-owned residual storage; `extent` encloses every nonzero coefficient.
+pub(crate) fn residual_block_into(
+    levels: &[i32],
+    scaling: Option<&ScalingFactorMatrix>,
+    params: BlockParams,
+    extent: Option<(usize, usize)>,
+    r: &mut [i32],
+) -> Result<(), TransformError> {
     let n_tbs = params.n_tbs;
     let log2_tbs = log2_tbs(n_tbs).ok_or(TransformError::InvalidBlockSize(n_tbs))?;
     if !(8..=16).contains(&params.bit_depth) {
@@ -1066,6 +1315,9 @@ pub fn residual_block(
             got: levels.len(),
         });
     }
+    if r.len() != count {
+        return Err(TransformError::LengthMismatch { expected: count, got: r.len() });
+    }
 
     // §8.6.2 rotateCoeffs: 1 iff transform_skip_rotation_enabled_flag,
     // nTbS == 4, MODE_INTRA.
@@ -1076,7 +1328,7 @@ pub fn residual_block(
     // §8.6.2 cu_transquant_bypass_flag == 1 path (eq. 8-297 / array
     // copy): no scaling, no transform, no bdShift.
     if params.transquant_bypass {
-        let mut r = vec![0i32; count];
+        r.fill(0);
         for y in 0..n_tbs {
             for x in 0..n_tbs {
                 let (sx, sy) = if rotate {
@@ -1087,7 +1339,7 @@ pub fn residual_block(
                 r[y * n_tbs + x] = levels[sy * n_tbs + sx];
             }
         }
-        return Ok(r);
+        return Ok(());
     }
 
     // §8.6.2 ordered step 1: the §8.6.3 scaling process.
@@ -1113,7 +1365,7 @@ pub fn residual_block(
     if params.transform_skip {
         // eq. 8-298: r[x][y] = (rotate ? d[n-x-1][n-y-1] : d[x][y]) << tsShift.
         let ts_shift = 5 + log2_tbs as i32;
-        let mut r = vec![0i32; count];
+        r.fill(0);
         for y in 0..n_tbs {
             for x in 0..n_tbs {
                 let (sx, sy) = if rotate {
@@ -1131,21 +1383,53 @@ pub fn residual_block(
                 *rv = (((*rv as i64) + round) >> bd_shift) as i32;
             }
         }
-        return Ok(r);
+        return Ok(());
     }
     // §8.6.4 transformation process (trType 1 iff MODE_INTRA, nTbS == 4,
     // cIdx == 0), with the eq. 8-299 round applied to its output.
     let tr_type = matches!(params.pred_mode, PredMode::Intra)
         && n_tbs == 4
         && matches!(params.component, Component::Luma);
-    Ok(scaled_inverse_transform(
-        levels,
-        n_tbs,
-        &scaler,
-        tr_type,
-        (params.bit_depth, params.extended_precision),
-        bd_shift,
-    ))
+    let support = extent.or_else(|| nonzero_extent(levels, n_tbs));
+    if let Some((cols, rows)) = support {
+        if cols == 1 && rows == 1 {
+            let d0 = [scaler.scale(levels[0], 0, 0)];
+            inverse_transform_passes(
+                (&d0, 1),
+                n_tbs,
+                tr_type,
+                (params.bit_depth, params.extended_precision),
+                (1, 1),
+                bd_shift,
+                r,
+            );
+        } else {
+            std::thread_local! {
+                static SCALED_BUF: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+            }
+            SCALED_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let need = rows * n_tbs;
+                if buf.len() < need {
+                    buf.resize(need, 0);
+                }
+                let d = &mut buf[..need];
+                scaler.scale_rows(levels, n_tbs, rows, d);
+                inverse_transform_passes(
+                    (d, n_tbs),
+                    n_tbs,
+                    tr_type,
+                    (params.bit_depth, params.extended_precision),
+                    (cols, rows),
+                    bd_shift,
+                    r,
+                );
+            });
+        }
+    } else {
+        r.fill(0);
+    }
+    Ok(())
 }
 
 /// §8.6.5 — residual modification process for blocks using a transform

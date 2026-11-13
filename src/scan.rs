@@ -274,6 +274,12 @@ pub(crate) fn scan_order_table(
     Ok(&SCAN_ORDER[usize::from(scan_idx.index())][usize::from(log2_block_size)])
 }
 
+/// Direct access after the residual driver validates its transform and scan.
+#[inline]
+pub(crate) fn residual_scan_order(log2: u8, scan: ScanIdx) -> &'static [ScanPos] {
+    &SCAN_ORDER[usize::from(scan.index())][usize::from(log2)]
+}
+
 /// The inverse of each populated §7.4.2 `ScanOrder` entry: the scan
 /// position `sPos` of cell `( x, y )`, stored at `y * blkSize + x`.
 static SCAN_POSITION: std::sync::LazyLock<[[Vec<u16>; 6]; 4]> = std::sync::LazyLock::new(|| {
@@ -290,15 +296,10 @@ static SCAN_POSITION: std::sync::LazyLock<[[Vec<u16>; 6]; 4]> = std::sync::LazyL
     })
 });
 
-/// The scan position of each cell of `ScanOrder[ log2BlockSize ][
-/// scanIdx ]`, indexed `y * ( 1 << log2BlockSize ) + x`: the same
-/// validity rule as [`scan_order`].
-pub(crate) fn scan_position_table(
-    log2_block_size: u8,
-    scan_idx: ScanIdx,
-) -> Result<&'static [u16], ScanOrderError> {
-    scan_order_table(log2_block_size, scan_idx)?;
-    Ok(&SCAN_POSITION[usize::from(scan_idx.index())][usize::from(log2_block_size)])
+/// Inverse scan access after residual-parameter validation.
+#[inline]
+pub(crate) fn residual_scan_position(log2: u8, scan: ScanIdx) -> &'static [u16] {
+    &SCAN_POSITION[usize::from(scan.index())][usize::from(log2)]
 }
 
 #[cfg(test)]

@@ -414,6 +414,7 @@ impl ColourMappingTable {
         v.clamp(0, 32) as u8
     }
 
+    #[cold]
     fn parse(br: &mut BitReader<'_>) -> Result<Self, PpsError> {
         let num_cm_ref_layers_minus1 = br.ue()?;
         if num_cm_ref_layers_minus1 > 61 {
@@ -500,6 +501,7 @@ impl ColourMappingTable {
     /// `colour_mapping_octants( inpDepth, idxY, idxCb, idxCr, inpLength )`
     /// (F.7.3.2.3.6). Recursion depth is bounded by `cm_octant_depth`
     /// (<= 3) and the cell count by `8^depth * PartNumY` (<= 512 * 8).
+    #[cold]
     fn parse_octants(
         &mut self,
         br: &mut BitReader<'_>,
@@ -607,6 +609,7 @@ impl PpsMultilayerExtension {
             .find(|o| o.ref_loc_offset_layer_id == nuh_layer_id)
     }
 
+    #[cold]
     fn parse(br: &mut BitReader<'_>) -> Result<Self, PpsError> {
         let poc_reset_info_present_flag = br.u1()? != 0;
         let pps_infer_scaling_list_flag = br.u1()? != 0;
@@ -755,6 +758,7 @@ impl PpsRangeExtension {
     /// Decode `pps_range_extension()` (§7.3.2.3.2). The leading
     /// `log2_max_transform_skip_block_size_minus2` is present only when
     /// `transform_skip_enabled_flag` (a general-body field) is set.
+    #[cold]
     fn parse(br: &mut BitReader, transform_skip_enabled_flag: bool) -> Result<Self, PpsError> {
         let log2_max_transform_skip_block_size_minus2 = if transform_skip_enabled_flag {
             br.ue()?
@@ -878,6 +882,7 @@ impl PpsSccExtension {
     /// the palette predictor initializer `u(v)` widths come from this
     /// body's own `luma_bit_depth_entry_minus8` /
     /// `chroma_bit_depth_entry_minus8`, so no SPS context is needed.
+    #[cold]
     fn parse(br: &mut BitReader) -> Result<Self, PpsError> {
         let pps_curr_pic_ref_enabled_flag = br.u1()? != 0;
         let residual_adaptive_colour_transform_enabled_flag = br.u1()? != 0;
@@ -1134,11 +1139,13 @@ impl PicParameterSet {
     /// Parse `pic_parameter_set_rbsp()` starting from the first bit of
     /// the (already-unescaped) RBSP body — i.e. after the two-byte NAL
     /// header has been removed (see [`crate::nal::NalUnit`]).
+    #[cold]
     pub fn parse(rbsp: &[u8]) -> Result<Self, PpsError> {
         let mut br = BitReader::new(rbsp);
         Self::parse_inner(&mut br, rbsp)
     }
 
+    #[cold]
     fn parse_inner(br: &mut BitReader<'_>, rbsp: &[u8]) -> Result<Self, PpsError> {
         let pps_id_raw = br.ue()?;
         if pps_id_raw > 63 {
