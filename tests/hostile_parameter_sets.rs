@@ -7,11 +7,11 @@
 mod fixture_bytes;
 
 use fixture_bytes::{I_THEN_P_HEVC, MAIN10_HEVC, QP_HIGH_HEVC};
+use oxideav_h265::SequenceDecoder;
 use oxideav_h265::encoder::bitwriter::BitWriter;
 use oxideav_h265::encoder::nal::{annexb, nal_unit};
-use oxideav_h265::nal::{collect_nal_units, NalUnit};
+use oxideav_h265::nal::{NalUnit, collect_nal_units};
 use oxideav_h265::pps::PicParameterSet;
-use oxideav_h265::SequenceDecoder;
 use std::sync::Mutex;
 
 const VPS: u8 = 32;
@@ -104,10 +104,7 @@ fn retained_across_an_sps_change(first: &[u8]) -> Vec<u8> {
 fn assert_reference_missing(stream: &[u8], what: &str) {
     for result in decode_both(stream) {
         let error = result.expect_err(what);
-        assert!(
-            error.contains("reference picture is missing"),
-            "{what}: {error}"
-        );
+        assert!(error.contains("no reference picture"), "{what}: {error}");
     }
 }
 

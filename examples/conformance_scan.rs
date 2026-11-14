@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use oxideav_h265::decode_annexb_sequence;
 use oxideav_h265::nal::NalIter;
 use oxideav_h265::picture::Plane;
-use oxideav_h265::sei::{parse_sei_rbsp, PictureHash, SeiNalType, SeiPayload};
+use oxideav_h265::sei::{PictureHash, SeiNalType, SeiPayload, parse_sei_rbsp};
 
 /// RFC 1321 MD5 (self-contained; used only to check decoded output
 /// against the published conformance digests).
@@ -58,7 +58,7 @@ mod md5 {
         }
         msg.extend_from_slice(&bit_len.to_le_bytes());
 
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut m = [0u32; 16];
             for (i, w) in m.iter_mut().enumerate() {
                 *w = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -267,9 +267,17 @@ fn scan_branch(branch_dir: &Path, filter: &str, summary: &mut String) -> (usize,
                 let n = frames.len();
                 let mut out8 = Vec::new();
                 let mut out16 = Vec::new();
+                // (Cr, Y, Cb) plane order: the R, G, B output of a
+                // stream that codes G, B, R planes.
+                let mut out8_rgb = Vec::new();
                 let mut all8 = true;
                 for f in &frames {
                     if let Some(p) = f.picture.to_planar_u8() {
+                        let luma = f.picture.width_luma() * f.picture.height_luma();
+                        if p.len() == 3 * luma {
+                            out8_rgb.extend_from_slice(&p[2 * luma..]);
+                            out8_rgb.extend_from_slice(&p[..2 * luma]);
+                        }
                         out8.extend(p);
                     } else {
                         all8 = false;
@@ -289,6 +297,12 @@ fn scan_branch(branch_dir: &Path, filter: &str, summary: &mut String) -> (usize,
                 } else if digests.contains(&d16) {
                     pass += 1;
                     format!("PASS16 {stem}: {n} frames")
+                } else if all8
+                    && out8_rgb.len() == out8.len()
+                    && digests.contains(&md5::hex(&out8_rgb))
+                {
+                    pass += 1;
+                    format!("PASS8  {stem}: {n} frames (planes written as R, G, B)")
                 } else {
                     // Frame-level triage against the stream's own
                     // decoded-picture-hash SEI messages (order-free

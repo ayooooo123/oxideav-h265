@@ -12,9 +12,11 @@
 mod fixture_bytes;
 
 use fixture_bytes::md5;
-use oxideav_core::{CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
-use oxideav_h265::nal::{collect_nal_units, NalUnit};
-use oxideav_h265::sequence::{decode_annexb_sequence, LayerTarget, SequenceDecoder};
+use oxideav_core::{
+    CodecParameters, Decoder, Error, Frame, LayerIdentity, LayerInfo, Packet, TimeBase,
+};
+use oxideav_h265::nal::{NalUnit, collect_nal_units};
+use oxideav_h265::sequence::{LayerTarget, SequenceDecoder, decode_annexb_sequence};
 
 const STREAM: &[u8] = include_bytes!("fixture_bytes/r462-mvhevc-3au.hevc");
 const WIDTH: usize = 960;
@@ -89,6 +91,22 @@ fn mvhevc_layer_targets_select_views() {
     let both = run(LayerTarget::View(0));
     assert_eq!(both.len(), 3);
     assert!(both.iter().all(|(l, _)| *l == 0));
+    // A layer set: every one of its layers decoded and output.
+    let base_set = run(LayerTarget::LayerSet(0));
+    assert_eq!(base_set.len(), 3);
+    assert!(base_set.iter().all(|(l, _)| *l == 0));
+    for ls in [1, usize::MAX] {
+        let out = run(LayerTarget::LayerSet(ls));
+        assert_eq!(out.len(), 6, "layer set {ls}: both views");
+        for (view, want) in [(0u8, VIEW0_MD5), (1, VIEW1_MD5)] {
+            let all: Vec<u8> = out
+                .iter()
+                .filter(|(l, _)| *l == view)
+                .flat_map(|(_, p)| p.clone())
+                .collect();
+            assert_eq!(md5::hex(&all), want, "layer set {ls}, view {view}");
+        }
+    }
 }
 
 /// The coded form of a NAL unit (two-byte header + escaped payload).
@@ -181,17 +199,22 @@ fn layered_extradata_and_samples(stream: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
     (hvcc, samples)
 }
 
-fn collect_frames(dec: &mut Box<dyn Decoder>, samples: &[Vec<u8>]) -> Vec<Vec<u8>> {
+/// The frames a registry decoder emits: each one's layer identity and
+/// its image planes concatenated.
+fn collect_frames(
+    dec: &mut Box<dyn Decoder>,
+    samples: &[Vec<u8>],
+) -> Vec<(Option<LayerIdentity>, Vec<u8>)> {
     let mut out = Vec::new();
     let mut take = |dec: &mut Box<dyn Decoder>| loop {
         match dec.receive_frame() {
             Ok(Frame::Video(v)) => {
                 assert_eq!(v.planes[0].stride, WIDTH);
                 let mut f = Vec::new();
-                for p in &v.planes {
+                for p in v.image_planes() {
                     f.extend_from_slice(&p.data);
                 }
-                out.push(f);
+                out.push((v.layer(), f));
             }
             Ok(_) => panic!("non-video frame"),
             Err(Error::NeedMore) | Err(Error::Eof) => break,
@@ -221,12 +244,40 @@ fn mvhevc_registry_hvcc_lhvc_extradata_emits_both_views() {
     let mut dec = oxideav_h265::make_decoder(&params).expect("decoder");
     let frames = collect_frames(&mut dec, &samples);
     assert_eq!(frames.len(), 6);
-    let v0: Vec<u8> = frames.iter().step_by(2).flatten().copied().collect();
+    // Every frame names its layer, view and access unit; the stream
+    // description lists both views, the second predicting from the base.
+    let au_of = |i: usize| frames[i].0.and_then(|id| id.access_unit);
+    for (i, (id, _)) in frames.iter().enumerate() {
+        let id = id.expect("layer identity");
+        assert_eq!(id.layer_id, (i % 2) as u16, "frame {i}");
+        assert_eq!(id.view_id, Some((i % 2) as u16), "frame {i}");
+        assert_eq!(
+            au_of(i),
+            au_of(i ^ 1),
+            "frame {i}: one access unit per pair"
+        );
+    }
+    let layers = dec.output_params().expect("output params").layers;
+    assert_eq!(
+        layers,
+        vec![
+            LayerInfo::new(0).with_view_id(0),
+            LayerInfo::new(1)
+                .with_view_id(1)
+                .with_depends_on(vec![0u16]),
+        ]
+    );
+    let v0: Vec<u8> = frames
+        .iter()
+        .step_by(2)
+        .flat_map(|(_, f)| f)
+        .copied()
+        .collect();
     let v1: Vec<u8> = frames
         .iter()
         .skip(1)
         .step_by(2)
-        .flatten()
+        .flat_map(|(_, f)| f)
         .copied()
         .collect();
     assert_eq!(md5::hex(&v0), VIEW0_MD5, "base view through the registry");
@@ -238,6 +289,7 @@ fn mvhevc_registry_hvcc_lhvc_extradata_emits_both_views() {
         ("layer", "1", VIEW1_MD5),
         ("view", "1", VIEW1_MD5),
         ("ols", "0", VIEW0_MD5),
+        ("layerset", "0", VIEW0_MD5),
     ] {
         let mut params = CodecParameters::video("h265".into());
         params.extradata = extradata.clone();
@@ -245,10 +297,135 @@ fn mvhevc_registry_hvcc_lhvc_extradata_emits_both_views() {
         let mut dec = oxideav_h265::make_decoder(&params).expect("decoder");
         let frames = collect_frames(&mut dec, &samples);
         assert_eq!(frames.len(), 3, "{key}={val}");
-        let all: Vec<u8> = frames.into_iter().flatten().collect();
+        let all: Vec<u8> = frames.into_iter().flat_map(|(_, f)| f).collect();
         assert_eq!(md5::hex(&all), want, "{key}={val}");
     }
     let mut params = CodecParameters::video("h265".into());
     params.options = params.options.set("layer", "64");
     assert!(oxideav_h265::make_decoder(&params).is_err());
+}
+
+/// A non-base-layer SPS that arrives BEFORE the VPS its F.7.3.2.2.1
+/// inference reads (an `lhvC` record may order its arrays SPS, PPS,
+/// VPS — the HEIF conformance suite's `multilayer00x.heic` items do)
+/// is parked and parsed when the VPS arrives: §7.4.2.4.2 only
+/// requires a parameter set to be available before its activation.
+/// Both views decode exactly as from the stream's own order.
+#[test]
+fn non_base_sps_before_its_vps_is_deferred_not_refused() {
+    let units = collect_nal_units(STREAM).expect("nal walk");
+    let is_ps = |u: &NalUnit| matches!(u.header.nal_unit_type, 32..=34);
+    let mut reordered: Vec<NalUnit> = Vec::with_capacity(units.len());
+    // SPSs first (base, then layer 1), then PPSs, then the VPS last.
+    for t in [33u8, 34, 32] {
+        reordered.extend(
+            units
+                .iter()
+                .filter(|u| u.header.nal_unit_type == t)
+                .cloned(),
+        );
+    }
+    reordered.extend(units.iter().filter(|u| !is_ps(u)).cloned());
+    let mut dec = SequenceDecoder::new();
+    for u in reordered {
+        dec.push_nal_unit(u).expect("push");
+    }
+    let frames = dec.finish().expect("finish");
+    assert_eq!(frames.len(), 6, "three access units x two views");
+    let mut views: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    for (i, f) in frames.iter().enumerate() {
+        assert!(f.output);
+        assert_eq!(f.layer_id, (i % 2) as u8);
+        views[i % 2].extend_from_slice(&planar(&f.output_picture()));
+    }
+    assert_eq!(md5::hex(&views[0]), VIEW0_MD5, "base view digest");
+    assert_eq!(md5::hex(&views[1]), VIEW1_MD5, "second view digest");
+}
+
+/// §7.4.2.2: NAL units with `nuh_layer_id` 63 are ignored whole — a
+/// garbage VPS and a "first slice segment" VCL unit of layer 63 slipped
+/// in front of and between the access units change nothing.
+#[test]
+fn nuh_layer_id_63_units_are_ignored() {
+    // VPS_NUT and TRAIL_R headers with nuh_layer_id 63, random payloads
+    // (the VCL one with first_slice_segment_in_pic_flag set).
+    let junk: &[&[u8]] = &[
+        &[0, 0, 0, 1, 0x41, 0xF9, 0x5A, 0xC3, 0x17, 0xEE],
+        &[0, 0, 0, 1, 0x03, 0xF9, 0xB4, 0x22, 0x9D, 0x01],
+    ];
+    let starts: Vec<usize> = STREAM
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0, 0, 0, 1])
+        .map(|(i, _)| i)
+        .collect();
+    let mid = starts[starts.len() / 2];
+    let mut stream = Vec::new();
+    for j in junk {
+        stream.extend_from_slice(j);
+    }
+    stream.extend_from_slice(&STREAM[..mid]);
+    for j in junk {
+        stream.extend_from_slice(j);
+    }
+    stream.extend_from_slice(&STREAM[mid..]);
+    let frames = decode_annexb_sequence(&stream).expect("decode");
+    assert_eq!(frames.len(), 6);
+    let mut views: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    for f in &frames {
+        views[usize::from(f.layer_id)].extend_from_slice(&planar(&f.output_picture()));
+    }
+    assert_eq!(md5::hex(&views[0]), VIEW0_MD5);
+    assert_eq!(md5::hex(&views[1]), VIEW1_MD5);
+}
+
+/// An enhancement layer entered at a non-IRAP picture (the second
+/// view's IRAP picture removed from the first access unit): F.8.1.7
+/// generates the temporal references the layer never decoded, F.8.1.3
+/// leaves the layer uninitialized and F.8.1.6 withholds its pictures
+/// from output — the base view decodes and is output untouched. With
+/// `set_output_uninitialized_layers` the same pictures are output.
+#[test]
+fn layer_entered_at_non_irap_decodes_without_output_unless_requested() {
+    let units = collect_nal_units(STREAM).expect("nal walk");
+    let mut cut = Vec::new();
+    let mut dropped = 0;
+    for u in &units {
+        let irap = matches!(u.header.nal_unit_type, 16..=23);
+        if u.header.nuh_layer_id == 1 && irap {
+            dropped += 1;
+            continue;
+        }
+        cut.extend_from_slice(&[0, 0, 0, 1]);
+        cut.extend_from_slice(&coded(u));
+    }
+    assert!(dropped > 0, "the second view's IRAP slices were removed");
+
+    let run = |request: bool| {
+        let mut dec = SequenceDecoder::new();
+        dec.set_output_uninitialized_layers(request);
+        dec.push_annexb(&cut).expect("push");
+        dec.finish().expect("finish")
+    };
+    let default = run(false);
+    let base: Vec<u8> = default
+        .iter()
+        .filter(|f| f.layer_id == 0)
+        .flat_map(|f| {
+            assert!(f.output);
+            planar(&f.output_picture())
+        })
+        .collect();
+    assert_eq!(md5::hex(&base), VIEW0_MD5, "base view untouched");
+    let second: Vec<_> = default.iter().filter(|f| f.layer_id == 1).collect();
+    assert_eq!(second.len(), 2, "the two remaining second-view pictures");
+    assert!(second.iter().all(|f| !f.output), "F.8.1.6: not output");
+
+    let requested = run(true);
+    assert_eq!(requested.len(), default.len());
+    for (a, b) in requested.iter().zip(&default) {
+        assert_eq!((a.layer_id, a.poc), (b.layer_id, b.poc));
+        assert!(a.output, "layer {} poc {} is output", a.layer_id, a.poc);
+        assert_eq!(a.picture, b.picture, "same samples either way");
+    }
 }

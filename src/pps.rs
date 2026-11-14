@@ -117,6 +117,7 @@ use crate::sps::OpaqueTail;
 
 /// Errors that can arise while parsing a PPS RBSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PpsError {
     /// The RBSP ran out of bits before the PPS was fully parsed.
     Truncated,
@@ -553,7 +554,7 @@ impl ColourMappingTable {
             for j in 0..4 {
                 cell.coded_res_flag[j] = br.u1()? != 0;
                 if cell.coded_res_flag[j] {
-                    for c in 0..3 {
+                    for res in &mut cell.res[j] {
                         let q = br.ue()?;
                         if q > 1 << 16 {
                             return Err(PpsError::ValueOutOfRange {
@@ -569,7 +570,7 @@ impl ColourMappingTable {
                         };
                         let mag =
                             ((i64::from(q) << ls_bits) + i64::from(r)) << self.cm_res_quant_bits;
-                        cell.res[j][c] = (if s { -mag } else { mag }) as i32;
+                        *res = (if s { -mag } else { mag }) as i32;
                     }
                 }
             }
@@ -1342,7 +1343,10 @@ impl PicParameterSet {
         let log2_parallel_merge_level_minus2 = br.ue()?;
         let slice_segment_header_extension_present_flag = br.u1()? != 0;
 
-        let pps_extension_present_flag = br.u1()? != 0;
+        // A PPS whose RBSP holds nothing but rbsp_trailing_bits( ) (or
+        // nothing at all) here carries no pps_extension_present_flag
+        // (§7.2 more_rbsp_data( ) is FALSE): taken as 0.
+        let pps_extension_present_flag = br.more_rbsp_data() && br.u1()? != 0;
         let (
             extension_flags,
             pps_range_extension,
@@ -1386,8 +1390,28 @@ impl PicParameterSet {
             // SCC body can be decoded in place only when no
             // (still-opaque) 3D body precedes it; otherwise it stays
             // inside the opaque tail.
+            // A PPS written before the SCC extension existed (the
+            // version-2 syntax, where the six bits after the multilayer
+            // flag were all `pps_extension_6bits`) can carry a 1 in the
+            // position that now reads `pps_scc_extension_flag`, with
+            // ordinary extension data behind it. When the RBSP ends before
+            // an SCC body does, the bits are kept as extension data — which
+            // §7.4.3.3.1 tells a decoder to ignore — instead of refusing
+            // the PPS.
+            let mut scc_misfit = false;
             let scc_ext = if flags.scc_decodable_in_place() {
-                Some(PpsSccExtension::parse(br)?)
+                let mut trial = br.clone();
+                match PpsSccExtension::parse(&mut trial) {
+                    Ok(e) => {
+                        *br = trial;
+                        Some(e)
+                    }
+                    Err(PpsError::Truncated) => {
+                        scc_misfit = true;
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             };
@@ -1397,7 +1421,7 @@ impl PicParameterSet {
             // rest of the RBSP as an opaque tail starting at the first
             // un-decoded body's bit position. Otherwise only
             // rbsp_trailing_bits remains, consumed implicitly.
-            let tail = if flags.has_opaque_body_after_decoded() {
+            let tail = if scc_misfit || flags.has_opaque_body_after_decoded() {
                 Some(OpaqueTail::capture_at(br.bit_pos(), rbsp))
             } else {
                 None
@@ -1681,7 +1705,7 @@ mod tests {
         bits += "0";
         // rbsp_trailing_bits(): stop bit '1' then zero-pad to a byte.
         bits += "1";
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1717,7 +1741,7 @@ mod tests {
         bits += "0000"; // pps_range/multilayer/3d/scc flags = 0
         bits += "0000"; // pps_extension_4bits = 0
         bits += "1"; // rbsp stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1747,13 +1771,13 @@ mod tests {
         bits += "1"; // pps_range_extension_flag = 1
         bits += "000"; // pps_multilayer/3d/scc = 0
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_range_extension() body (transform_skip off):
+        // pps_range_extension() body (transform_skip off):
         bits += "1"; // cross_component_prediction_enabled_flag = 1
         bits += "0"; // chroma_qp_offset_list_enabled_flag = 0
         bits += "010"; // log2_sao_offset_scale_luma = 1 (ue)
         bits += "1"; // log2_sao_offset_scale_chroma = 0 (ue)
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1783,12 +1807,12 @@ mod tests {
         bits += "1"; // pps_extension_present_flag = 1
         bits += "1"; // pps_range_extension_flag = 1
         bits += "0000000"; // multilayer/3d/scc + 4bits = 0
-                           // pps_range_extension() body (transform_skip off):
+        // pps_range_extension() body (transform_skip off):
         bits += "0"; // cross_component_prediction_enabled_flag = 0
         bits += "1"; // chroma_qp_offset_list_enabled_flag = 1
         bits += "1"; // diff_cu_chroma_qp_offset_depth = 0 (ue)
         bits += "010"; // chroma_qp_offset_list_len_minus1 = 1 (ue) → 2 entries
-                       // entry 0: cb=+1 (se '010'), cr=-1 (se '011')
+        // entry 0: cb=+1 (se '010'), cr=-1 (se '011')
         bits += "010";
         bits += "011";
         // entry 1: cb=+2 (se '00100'), cr=0 (se '1')
@@ -1797,7 +1821,7 @@ mod tests {
         bits += "1"; // log2_sao_offset_scale_luma = 0 (ue)
         bits += "1"; // log2_sao_offset_scale_chroma = 0 (ue)
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1826,12 +1850,12 @@ mod tests {
         bits += "0"; // pps_3d_extension_flag = 0
         bits += "1"; // pps_scc_extension_flag = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_scc_extension():
+        // pps_scc_extension():
         bits += "1"; // pps_curr_pic_ref_enabled_flag = 1
         bits += "0"; // residual_adaptive_colour_transform_enabled_flag = 0
         bits += "0"; // pps_palette_predictor_initializers_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1856,7 +1880,7 @@ mod tests {
         bits += "1"; // pps_extension_present_flag = 1
         bits += "0001"; // range/multilayer/3d = 0, scc = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_scc_extension():
+        // pps_scc_extension():
         bits += "0"; // pps_curr_pic_ref_enabled_flag = 0
         bits += "1"; // residual_adaptive_colour_transform_enabled_flag = 1
         bits += "1"; // pps_slice_act_qp_offsets_present_flag = 1
@@ -1865,7 +1889,7 @@ mod tests {
         bits += "00100"; // pps_act_cr_qp_offset_plus3 = +2 (se '00100')
         bits += "0"; // pps_palette_predictor_initializers_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1893,19 +1917,19 @@ mod tests {
         bits += "1"; // pps_extension_present_flag = 1
         bits += "0001"; // range/multilayer/3d = 0, scc = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_scc_extension():
+        // pps_scc_extension():
         bits += "0"; // pps_curr_pic_ref_enabled_flag = 0
         bits += "1"; // residual_adaptive_colour_transform_enabled_flag = 1
         bits += "0"; // pps_slice_act_qp_offsets_present_flag = 0
-                     // pps_act_y_qp_offset_plus5 = +30 (se → codeNum 59,
-                     // ue '00000111100') → PpsActQpOffsetY = 25 > 12,
-                     // illegal
+        // pps_act_y_qp_offset_plus5 = +30 (se → codeNum 59,
+        // ue '00000111100') → PpsActQpOffsetY = 25 > 12,
+        // illegal
         bits += "00000111100";
         bits += "1"; // pps_act_cb_qp_offset_plus5 = 0 (se)
         bits += "1"; // pps_act_cr_qp_offset_plus3 = 0 (se)
         bits += "0"; // pps_palette_predictor_initializers_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1930,7 +1954,7 @@ mod tests {
         bits += "1"; // pps_extension_present_flag = 1
         bits += "0001"; // range/multilayer/3d = 0, scc = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_scc_extension():
+        // pps_scc_extension():
         bits += "0"; // pps_curr_pic_ref_enabled_flag = 0
         bits += "0"; // residual_adaptive_colour_transform_enabled_flag = 0
         bits += "1"; // pps_palette_predictor_initializers_present_flag = 1
@@ -1938,7 +1962,7 @@ mod tests {
         bits += "0"; // monochrome_palette_flag = 0 → numComps = 3
         bits += "1"; // luma_bit_depth_entry_minus8 = 0 (ue) → 8-bit luma
         bits += "1"; // chroma_bit_depth_entry_minus8 = 0 (ue) → 8-bit chroma
-                     // comp 0 (8-bit): 0x0A, 0x0B
+        // comp 0 (8-bit): 0x0A, 0x0B
         bits += "00001010";
         bits += "00001011";
         // comp 1 (8-bit): 0x0C, 0x0D
@@ -1948,7 +1972,7 @@ mod tests {
         bits += "00001110";
         bits += "00001111";
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1978,17 +2002,17 @@ mod tests {
         bits += "00"; // pps_multilayer/3d = 0
         bits += "1"; // pps_scc_extension_flag = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_range_extension() body (transform_skip off):
+        // pps_range_extension() body (transform_skip off):
         bits += "0"; // cross_component_prediction_enabled_flag = 0
         bits += "0"; // chroma_qp_offset_list_enabled_flag = 0
         bits += "1"; // log2_sao_offset_scale_luma = 0 (ue)
         bits += "1"; // log2_sao_offset_scale_chroma = 0 (ue)
-                     // pps_scc_extension():
+        // pps_scc_extension():
         bits += "1"; // pps_curr_pic_ref_enabled_flag = 1
         bits += "0"; // residual_adaptive_colour_transform_enabled_flag = 0
         bits += "0"; // pps_palette_predictor_initializers_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -1998,6 +2022,32 @@ mod tests {
         assert_eq!(re, PpsRangeExtension::default());
         let scc = pps.pps_scc_extension.expect("scc extension body");
         assert!(scc.pps_curr_pic_ref_enabled_flag);
+    }
+
+    /// A PPS whose bit in the `pps_scc_extension_flag` position is 1 but
+    /// whose following bits are no `pps_scc_extension( )` (the
+    /// version-2 `pps_extension_6bits` layout, with extension data
+    /// behind it) keeps those bits as ignored extension data instead of
+    /// failing the PPS.
+    #[test]
+    fn pps_scc_flag_without_an_scc_body_is_extension_data() {
+        let mut bits = minimal_pps_prefix_bits();
+        bits += "1"; // pps_extension_present_flag = 1
+        bits += "000"; // range / multilayer / 3d = 0
+        bits += "1"; // the pps_scc_extension_flag position = 1
+        bits += "0110"; // pps_extension_4bits != 0
+        // Extension data too short to be an SCC body: read as one, the
+        // RBSP ends inside the ACT QP offsets.
+        bits += "010"; // curr_pic_ref 0, ACT 1, slice ACT offsets 0
+        bits += "1"; // rbsp_trailing_bits stop bit
+        while !bits.len().is_multiple_of(8) {
+            bits += "0";
+        }
+        let rbsp = pack_bits(&bits);
+        let pps = PicParameterSet::parse(&rbsp).expect("PPS with misfit SCC bits");
+        assert!(pps.extension_flags.expect("flags").pps_scc_extension_flag);
+        assert!(pps.pps_scc_extension.is_none());
+        assert!(pps.opaque_tail.is_some());
     }
 
     /// F.7.3.2.3.4: a `pps_multilayer_extension()` body (poc-reset
@@ -2013,7 +2063,7 @@ mod tests {
         bits += "0"; // pps_3d_extension_flag = 0
         bits += "1"; // pps_scc_extension_flag = 1
         bits += "0000"; // pps_extension_4bits = 0
-                        // pps_multilayer_extension():
+        // pps_multilayer_extension():
         bits += "1"; // poc_reset_info_present_flag = 1
         bits += "0"; // pps_infer_scaling_list_flag = 0
         bits += "010"; // num_ref_loc_offsets = 1 (ue)
@@ -2030,12 +2080,12 @@ mod tests {
         bits += "0001001"; // phase_hor_chroma_plus8 = 8 (ue)
         bits += "0001100"; // phase_ver_chroma_plus8 = 11 (ue)
         bits += "0"; // colour_mapping_enabled_flag = 0
-                     // pps_scc_extension():
+        // pps_scc_extension():
         bits += "1"; // pps_curr_pic_ref_enabled_flag = 1
         bits += "0"; // residual_adaptive_colour_transform_enabled_flag = 0
         bits += "0"; // pps_palette_predictor_initializers_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2100,10 +2150,10 @@ mod tests {
         bits += "00"; // cm_delta_flc_bits_minus1 = 0 → CMResLSBits = 9
         bits += "1"; // cm_adapt_threshold_u_delta = 0
         bits += "1"; // cm_adapt_threshold_v_delta = 0
-                     // colour_mapping_octants( 0, 0, 0, 0, 2 ):
+        // colour_mapping_octants( 0, 0, 0, 0, 2 ):
         bits += "1"; // split_octant_flag = 1
-                     // eight leaves at depth 1 (no split flag), PartNumY = 1:
-                     // leaf 0: j=0 coded with residuals (q=1, r=3, s=1) x3, j=1..3 not coded
+        // eight leaves at depth 1 (no split flag), PartNumY = 1:
+        // leaf 0: j=0 coded with residuals (q=1, r=3, s=1) x3, j=1..3 not coded
         bits += "1"; // coded_res_flag[0]
         for _ in 0..3 {
             bits += "010"; // res_coeff_q = 1
@@ -2115,7 +2165,7 @@ mod tests {
             bits += "0000"; // remaining leaves: nothing coded
         }
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2149,7 +2199,7 @@ mod tests {
         bits += "0000"; // pps_extension_4bits = 0
         bits += "11001100"; // opaque 3d + scc span sentinel
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2171,7 +2221,7 @@ mod tests {
         bits += "1"; // diff_cu_chroma_qp_offset_depth = 0 (ue)
         bits += "00111"; // chroma_qp_offset_list_len_minus1 = 6 (ue) → > 5
         bits += "1"; // padding to keep a well-formed buffer
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2200,7 +2250,7 @@ mod tests {
         bits += "0001"; // pps_extension_4bits = 1 (reserved, non-zero)
         bits += "0"; // a single pps_extension_data_flag value
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2219,7 +2269,7 @@ mod tests {
         let mut bits = minimal_pps_prefix_bits();
         bits += "0"; // pps_extension_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2238,9 +2288,9 @@ mod tests {
     fn parses_scaling_list_present() {
         let mut bits = minimal_pps_prefix_bits_until_scaling_list();
         bits += "1"; // pps_scaling_list_data_present_flag = 1
-                     // scaling_list_data(): 24 slots, each '0' (pred_mode
-                     // = 0) + '1' (scaling_list_pred_matrix_id_delta ue
-                     // = 0). sizeId 0/1/2 each 6 slots; sizeId 3 only 2.
+        // scaling_list_data(): 24 slots, each '0' (pred_mode
+        // = 0) + '1' (scaling_list_pred_matrix_id_delta ue
+        // = 0). sizeId 0/1/2 each 6 slots; sizeId 3 only 2.
         for size_id in 0..4 {
             let step = if size_id == 3 { 3 } else { 1 };
             let mut m = 0;
@@ -2256,7 +2306,7 @@ mod tests {
         bits += "0"; // slice_segment_header_extension_present_flag
         bits += "0"; // pps_extension_present_flag
         bits += "1"; // rbsp stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2312,8 +2362,8 @@ mod tests {
         bits += "0"; // cabac_init_present_flag
         bits += "1"; // num_ref_idx_l0_default_active_minus1 = 0
         bits += "1"; // num_ref_idx_l1_default_active_minus1 = 0
-                     // init_qp_minus26 = -70 → se value -70: codeNum = 2*70 = 140.
-                     // ue(140): leadingZeroBits = 7, suffix = 140+1-128 = 13.
+        // init_qp_minus26 = -70 → se value -70: codeNum = 2*70 = 140.
+        // ue(140): leadingZeroBits = 7, suffix = 140+1-128 = 13.
         bits += "0000000"; // 7 leading zeros
         bits += "1"; // terminator
         bits += "0001101"; // 7-bit suffix = 13 → codeNum = 127 + 13 = 140
@@ -2336,7 +2386,7 @@ mod tests {
         bits += "0"; // slice_segment_header_extension_present_flag
         bits += "0"; // pps_extension_present_flag = 0
         bits += "1"; // rbsp_trailing_bits stop bit
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);
@@ -2369,7 +2419,7 @@ mod tests {
         bits += "0"; // entropy_coding_sync_enabled_flag = 0
         bits += "00000101001"; // num_tile_columns_minus1 ue = 40
         bits += "1"; // num_tile_rows_minus1 = 0
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits += "0";
         }
         let rbsp = pack_bits(&bits);

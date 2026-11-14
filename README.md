@@ -20,9 +20,9 @@ transform, intra block copy), and a 37-stream black-box tool-axis
 sweep (round 410) held byte-exact by nine embedded pins. Against the
 staged **official JCT-VC RExt / SCC conformance corpus** (61
 decodable bitstreams with published output digests,
-`docs/video/h265/conformance/`), 46 streams decode byte-exact
-(round 444; docs-gated pins in `tests/conformance_official.rs`) —
-**the complete 46-stream RExt branch**: transform-skip-context,
+`docs/video/h265/conformance/`), **all 61 streams decode byte-exact**
+(docs-gated pins in `tests/conformance_official.rs`) — the complete
+46-stream RExt branch: transform-skip-context,
 wavefronts-inside-tiles / aligned-bypass / high-throughput,
 persistent-Rice(-seeded and single-stream-anchor), Monochrome
 8/12/16-bit, Main 4:2:2 10, the COMPLETE 4:4:4
@@ -31,9 +31,45 @@ the 4:4:4 `GENERAL_*` multi-tool family, `WAVETILES` (wavefronts +
 tiles + dependent slice segments in one picture), the
 cross-component-prediction anchors (`CCP_{8,10,12}bit`), `QMATRIX_A`,
 unequal luma/chroma depths (`Bitdepth_A/B`), `SAO_A_RExt`, and
-`ExplicitRdpcm_A`. All 15 official SCC bitstreams parse end to end
-(round 444 §7.3.8.10 ACT-gate fix); their reconstruction is not yet
-byte-exact. Coverage:
+`ExplicitRdpcm_A` — and the complete 15-stream **SCC branch** (round
+487; 0 of 15 before it): palette mode with predictor initializers and
+palette sizes 0 and 1, intra block copy / current-picture referencing
+in P and B pictures, the adaptive colour transform with slice-level
+QP offsets, adaptive motion vector resolution, the 8x8 bi-prediction
+restriction, intra boundary filter control and the screen-extended
+high-throughput 4:4:4 profiles at 8 / 10 bits and extended precision:
+
+| SCC stream | content | result |
+|---|---|---|
+| `Bipred_8by8_A` | 416x240 4:2:0, 3 pictures, 8x8 bi-prediction restriction | byte-exact |
+| `DPB_Loop_Filters_A` | 1280x720 4:4:4, 10 pictures, loop filters off mid-stream | byte-exact |
+| `Delta_QP_Chroma_QP_Offsets_A` | 1280x720 4:4:4, CU QP deltas + chroma QP offset lists | byte-exact |
+| `HT_A` / `HT_B` / `HT_C` | high-throughput 4:4:4 at 10 bits (1920x1080), 8 bits, 8 bits with extended precision | byte-exact |
+| `IBF_Disabled_A` / `_B` | 4:4:4 / 4:2:0, 33 pictures each, intra boundary filtering disabled | byte-exact |
+| `MVRESIDC_A` / `_B` / `_C` | `motion_vector_resolution_control_idc` 0 / 1 / 2 | byte-exact |
+| `PPI_A` / `_B` | 4:4:4 / 4:2:0, 33 pictures each, SPS + PPS palette predictor initializers | byte-exact |
+| `Slice_ACT_QP_Offsets_A` | 4:4:4 G / B / R planes, adaptive colour transform QP offsets | byte-exact |
+| `Zero_and_One_Palette_Size_A` | 1920x1080 4:4:4, palettes of 0 and 1 entries | byte-exact |
+
+Each is checked against the digest its own sidecar publishes; the 14
+whose decoded pictures are staged also match those sample for sample
+(`examples/yuv_diff.rs` reports the first differing picture, plane and
+block). Three decoder defects stood between the parse-clean state and
+this: a palette coding unit's samples were deblocked (§8.7.2.5.7 /
+§8.7.2.5.8 set `nDp` / `nDq` to 0 on a palette side, while §8.7.3.1
+SAO still applies to it — the suppression map now carries the two
+cases apart); the `delta_qp( )` coded inside `palette_coding( )` was
+dropped for palette units of P / B pictures, scaling their escape
+samples at the predicted QP; and the §8.5.3.2.1 bi-to-uni restriction
+for 8x8 prediction blocks also fired on the 4x16 / 12x16 blocks of a
+16x16 asymmetric coding unit (eqs 8-86 / 8-87 give `nCbS / 2` in both
+directions for those; the conformance decode shows the rule is about
+the block's own size).
+The complete official **SHVC (Annex H scalable)
+conformance set** — 70 streams, spatial / SNR / colour-gamut /
+hybrid scalability — decodes every layer byte-exact, 161 of 162
+stream / output-layer-set pairs (round 481, `tests/shvc_conformance.rs`).
+Coverage:
 
 * intra pictures at every staged geometry / CTB size (16 / 32 / 64)
   and QP extreme (slice QP 1 and 45), with SAO on and off;
@@ -105,6 +141,41 @@ byte-exact. Coverage:
   stream's own decoded-picture-hash SEI matches this decoder.
   Twenty-five of them are vendored and CI-pinned on both transport
   paths (`tests/heic_stills.rs`);
+* **the HEIF conformance suite + device samples** (round 479): every
+  `.heic` under `docs/image/heif/{conformance,device-samples}` swept
+  through this decoder's standalone API on the payloads the HEIF
+  container yields (black-box extraction; the two refusals the
+  container crate reported — `iff_hevc_single_item*`, whose SPS codes
+  `max_bytes_per_pic_denom` 26 / 66 against the §E.3.1 bound — are
+  fixed by the §E.1 VUI policy below and CI-pinned,
+  `tests/heif_conformance_stills.rs`):
+
+  | files | HEVC payloads | result |
+  |---|---|---|
+  | `heic/C001–C025, C034, C039, C040, C042, C045–C053` (single items, grids, bursts, thumbnails, `iden` / `iovl` sources) | 118 `hvc1` items | all byte-exact vs the black-box decoder |
+  | `heic/C043, C044` (`pred`-referenced items: P pictures predicting from another item) | 5 items (2 inter-coded) | all byte-exact, the referenced item's access unit decoded first |
+  | `heic/MIAF001–007` (incl. 2048x2048 Main 10 and 4:4:4) | 12 items | all byte-exact |
+  | `heic/iff_hevc_single_item`, `_main10` | 2 items | byte-exact (the round-479 fix) |
+  | `heic/C026–C032, C036–C038, C041` (image sequences, `hevc` / `msf1` tracks) | 13 tracks, 8..16 pictures each (incl. a 1920x1080 run) | all byte-exact, every picture |
+  | `heic/multilayer001, 002, 003, 005` base items (`hvc1` items whose sample also carries the `nuh_layer_id` 1 slices) | 8 items | 7 byte-exact with the base layer targeted (`LayerTarget::Layer(0)`, the §8.1.2 default `TargetDecLayerIdList`); 1 (`multilayer002` item 20013, a `TRAIL_R` item) decodes but the black-box decoder refuses to start at a non-IRAP picture — no oracle |
+  | `heic/multilayer001, 002, 005` `lhv1` items (`lhvC` carrying both layers' parameter sets, SPS before VPS) | 6 items | decode (two output layers, 1024x512 / 512x256) — the black-box decoder refuses the SPS-before-VPS order and the scalability type, so no oracle; the SPS deferral below is what makes them decode |
+  | `heic/multilayer004` `lhv1` item (`exbl` external base layer: the base is an `avc1` item, Annex F hybrid scalability) | 1 item | not decodable by an HEVC decoder alone (the base layer is AVC) — refused as "inter-layer reference picture missing" |
+  | `cenc/*` (13 files) | 13 items | encrypted sample data (Common Encryption) — refused at the first CABAC read, a container-level reason |
+  | `heic/iff_hevc_tile_multiple_items_tbas` | — | the container crate refuses the file (`ipma` rows not strictly increasing) and so does the black-box demuxer; no payload extracted |
+  | `device-samples/IMG_5195.HEIC` (42 grid tiles 512x512) | 42 items | all byte-exact |
+  | `device-samples/iphone_13_pro_max.HEIC` (48 grid tiles, a 320x240 thumbnail, a 2016x1512 monochrome auxiliary) | 50 items | all byte-exact |
+
+  Two decoder changes came out of the sweep: a `bitstream_restriction`
+  block whose `ue(v)` values break their §E.3.1 bounds is **carried
+  as coded and reported** (`BitstreamRestriction::range_violation`)
+  instead of refusing the picture — §E.1: VUI parameters are not
+  required for constructing the luma or chroma samples, and the
+  bounded values are the producer's declarations about its own
+  bitstream, not inputs to the decoding process; and a non-base-layer
+  SPS arriving before the VPS its F.7.3.2.2.1 inference reads is
+  **parked and parsed when that VPS arrives** (§7.4.2.4.2 requires a
+  parameter set to be available before its activation, not to follow
+  the VPS in arrival order; `tests/multilayer.rs`);
 * **multi-layer bitstreams** (round 462): Annex F common syntax in
   full — the `vps_extension( )` layer model (layer / output layer
   sets, `rep_format( )`, `dpb_size( )`, VPS VUI), the multilayer SPS
@@ -122,20 +193,36 @@ byte-exact. Coverage:
   inter-view references through `ref_pic_lists_modification( )`)
   decode **byte-exact against a black-box reference decoder**, on the
   Annex B path and through the registry with `hvcC` + `lhvC`
-  extradata (`tests/multilayer.rs`). **Annex H SHVC**: the H.8.1.4
-  inter-layer reference derivation — spatial resampling (Tables H.1 /
-  H.2, 16-phase 8-tap luma / 4-tap chroma), bit-depth / chroma-format
-  promotion and motion-field resampling — pinned by a self-built
-  two-layer spatial-scalability stream whose enhancement picture
-  decodes to exactly the resampled base (no third-party SHVC producer
-  exists on this machine, so that path is self-consistency-validated).
+  extradata (`tests/multilayer.rs`). **Annex H SHVC** (round 481):
+  the H.8.1.4 inter-layer reference derivation in full — spatial
+  resampling (Tables H.1 / H.2, 16-phase 8-tap luma / 4-tap chroma,
+  reference-region and scaled offsets, resampling phases), bit-depth /
+  chroma-format promotion, motion-field resampling, and the H.8.1.4.4
+  **colour mapping** of colour-gamut scalability (the octant tables of
+  eqs F-50 / F-51) — plus external base layers (F.8.1.8), the
+  F.7.4.3.2.1 / F.7.4.3.3.1 scaling list inference and several
+  inter-layer reference pictures per picture. Against the **complete
+  official SHVC conformance set** (`docs/video/h265/conformance/shvc/`,
+  70 streams, checked per output picture and plane against each
+  output layer set's picture list) **161 of 162 stream / output layer
+  set pairs decode byte-exact** (`tests/shvc_conformance.rs`):
+
+  | group | streams | result |
+  |---|---|---|
+  | spatial scalability (`SRATIOS`, `SCREFOFF`, `REFREGOFF`, `RESPHASE`, `CONFCROP`, `ADAPTRES`, `RESCHANGE`, `REPFMT`, `SPSREPFMT`) | 14 | all layers, all OLS byte-exact |
+  | SNR / bit-depth / range-extension scalability (`SNR`, `SREXT_A..F` incl. 16-bit monochrome and 4:4:4) | 9 | byte-exact |
+  | colour-gamut scalability (`CGS_A..I`, 8 / 10-bit, with and without spatial scaling) | 9 | byte-exact |
+  | layer structure (`8LAYERS`, `LAYERID`, `LAYERID63`, `MAXTID`, `REFLAYER`, `MVD`, `INACTIVE`, `OLS`, `SPLITFLAG`, `DPB`, `SLLEV`, `POC`, `DISFLAG`, `SIM`, `INBLD`) | 26 | byte-exact |
+  | VPS / parameter-set syntax (`VUI`, `NONVUI`, `PSEXT`, `PPSSLIST`, `SPSSLIST`) | 9 | byte-exact |
+  | hybrid scalability (`HYBRID_A`, base layer supplied externally) | 1 | byte-exact |
+  | auxiliary layers (`ALPHA_A`, `DEPTH_A`) | 2 | every layer byte-exact; `ALPHA_A` OLS 1 lists the primary layer as an output next to the alpha layer, which the `default_output_layer_idc` derivation does not select — the layer-set target (`LayerTarget::LayerSet(1)`, `layerset=1`) reproduces that list row for row |
 
 **Encoder: recursive coding-quadtree I/P/B coding at CTB 16/32/64
 with temporal MVP, multi-reference lists, hierarchical GOPs, in-loop
 filters and rate control, registered.** `make_encoder` / `H265Encoder`
 with three modes:
 
-* `mode = "inter"` (`qp` 0..=51, `gop`, `bslices`, `amp`, `ctb`,
+* `mode = "inter"` (`qp` −QpBdOffsetY..=51, `gop`, `bslices`, `amp`, `ctb`,
   `refs`, `tmvp`, `tudepth`, `rdoq`, `sdh`, `sl`, `wp`, `wpp`,
   `tiles`, `pyramid` / `pyramidstep` / `adaptivegop`) —
   low-delay `IDR, P/B, …` GOPs (`encoder::inter::LowDelayPEncoder`)
@@ -267,8 +354,10 @@ streams) but the surveyed black-box reference decoder diverges on it
 combination is decoder-pinned only. Tiled pictures are decided
 **tile-parallel** under the core `ExecutionContext` budget
 (`with_threads` / `set_execution_context`; serial by default,
-bit-identical for any worker count), and a single-tile `wpp` picture
-**wavefront-parallel** (round 463): its CTB rows go to the workers
+bit-identical for any worker count), and a single-tile picture
+**wavefront-parallel** (round 463 for `wpp` streams; since round 488
+for every single-tile picture coded without RDOQ, whatever its
+syntax — see the round-488 notes below): its CTB rows go to the workers
 with the CTB at column `c` starting once the row above finished
 column `c + 1`, each worker deciding into its own state after pulling
 the above-row neighbourhood from the shared picture and publishing
@@ -313,6 +402,40 @@ the OS image reader renders the 8 / 10-bit layouts and full-range
 12-bit 4:2:0) black — for the lossless PCM streams and a third-party
 encoder's 12-bit 4:4:4 / 4:2:2 output alike (a reader limit, not a
 stream defect).
+
+**Every lossy HEIC sample layout also codes INTER** (round 479): the
+low-delay P / low-delay B and hierarchical-B coders take Main 10 /
+4:2:0 12-bit, 4:2:2 8 / 10-bit, 4:4:4 8 / 10 / 12-bit and monochrome
+pictures (`LowDelayPEncoder::new_fmt` / `PyramidEncoder::new_fmt` +
+`encode_frame_wide` / `flush_wide` on the direct API — `YuvFrameWide`
+in, `WideRecon` out — and `mode = "inter"` with any planar pixel
+format on the registry; `ctb` defaults to 64 there). The whole §8.5
+machinery runs at the layout's depth: the §8.5.3.3.3 interpolation
+shifts (`shift1 = Min(4, BitDepth − 8)`, `shift2 = 6`, `shift3 =
+Max(2, 14 − BitDepth)`), chroma motion vectors per `SubWidthC` /
+`SubHeightC` (§8.5.3.2.10: identity at 4:2:0, doubled on the
+full-resolution axes of 4:2:2 / 4:4:4), the chroma residual quadtree
+of the inter CU (two vertically stacked blocks per component at
+4:2:2, in-place 4x4 chroma at 4:4:4, none for monochrome), explicit
+weighted prediction with the §7.4.7.3 `WpOffsetBdShift`-scaled
+offsets (the fit runs in 8-bit units, the coded `luma_offset_lX` /
+`delta_chroma_offset_lX` stay 8-bit quantities), the λ ladder on
+`Qp′Y`, AQ / scene-cut statistics normalised to 8-bit units. A
+19-cell matrix — every layout × low-delay P / low-delay B / 4-frame
+pyramid on a five-frame synthetic pan — decodes through this crate's
+decoder to exactly the encoder reconstruction, the registry stream is
+byte-identical to the direct-API stream, and every cell is
+**byte-exact against a black-box reference decoder**
+(`tests/deep_inter_interop.rs`, CI-pinned digests). The engine is one
+`u16` sample path at every depth (the 8-bit 4:2:0 API is a thin
+shim, its golden streams unchanged); references are borrowed, not
+copied per frame. Three defects fell out of the matrix: the
+`intra_rd == 0` coder's `PART_NxN` chroma used the raw luma mode at
+4:2:2 instead of the Table 8-3-remapped derived mode (its stills
+were pinned at `rd` 2 only), the inter CU's intra fallback did the
+same, and a monochrome P / B picture emitted a depth-0 inter
+`cbf_luma` the decoder infers (the root transform-tree call's open
+parent gates read as "chroma coded").
 
 **Every HEIC sample layout** also encodes as a lossless PCM still (round
 462, `mode = "pcm"`): grey at 8 / 10 / 12 / 16 bits, 4:2:0 at 10 / 12
@@ -402,14 +525,183 @@ decoding ~20 %, intra prediction ~6 %, prediction + residual add ~4 %,
 deblocking ~6 %, SAO ~3 %, allocation ~6 %.
 
 Under a thread budget (`set_execution_context` / `SequenceDecoder::
-set_threads`), a WPP picture decodes its CTB rows in a wavefront (each
-row parsed and reconstructed by one worker into a row band with a
-four-line halo; the row below imports what each CTB publishes), a tiled
-picture decodes its tiles independently into rectangular bands (the
-tile-boundary CUs' deblocking strengths derived again over the merged
-motion field), every picture's deblocking and SAO run row-parallel, and
-the bytes equal the serial decode for any budget
-(`tests/threaded_decode.rs`).
+set_threads`), a sequence decodes **frame-parallel**: the §8.3 POC /
+RPS / DPB cycle stays on the calling thread in decode order, and up to
+`threads` pictures decode their slice data on workers at once. A
+picture still being decoded sits in the DPB as a stand-in; each worker
+reconstructs in CTB raster order and, as each CTB row completes,
+publishes the row's motion, keeps its unfiltered last line for the next
+row's intra prediction, deblocks it and SAO-filters every line whose
+window is final, publishing those lines — a later picture's worker
+waits only for the lines its motion vector and the interpolation taps
+reach. The last picture of a flush (a still) instead decodes in place:
+a WPP picture's CTB rows in a wavefront (each row parsed and
+reconstructed by one worker into a row band with a four-line halo), a
+tiled picture's tiles independently into rectangular bands, the
+deblocking and SAO row-parallel. The bytes equal the serial decode for
+any budget (`tests/threaded_decode.rs`, and the staged conformance
+corpus at 2 / 4 / 8 threads in `tests/conformance_official.rs`).
+
+Speed on a 10 s 1080p30 libx265 clip (single slice, WPP, B-frames,
+SAO; `examples/decode_bench.rs`, one access unit per packet, Apple M5
+Max): 3.1 s single-threaded, about 1.2 s on 4 threads and 0.85-0.9 s
+on 8, the output matching a black-box decoder's `framemd5` frame for
+frame.
+
+### Round 487: intra block copy without picture copies
+
+A coding unit predicted from the current picture (intra block copy,
+§8.5.3.1) reads the samples as they stood before the unit was written.
+The decoder used to keep a snapshot of the picture for that — and the
+first sample the unit wrote into each plane then copied the whole
+plane, once per such coding unit. Each prediction now copies only the
+window it reads (the reference block plus the interpolation reach,
+stopping at a picture edge so the edge padding is unchanged). The
+decoded bytes are identical — the 15 SCC conformance streams stay
+byte-exact, and a unit test compares window and whole-picture
+prediction across every picture edge and chroma format. Serial decode
+of the official SCC streams through the registry decoder
+(`examples/decode_bench`, CPU seconds, median of 3; peak RSS):
+
+| SCC stream | pictures | before | after | peak RSS before → after |
+| --- | --- | --- | --- | --- |
+| `PPI_A` (1280x720 4:4:4) | 33 | 1.30 s | 0.15 s | 259 → 199 MiB |
+| `IBF_Disabled_A` (1280x720 4:4:4) | 33 | 0.93 s | 0.14 s | 252 → 203 MiB |
+| `HT_C` (1280x720 4:4:4, extended precision) | 3 | 0.89 s | 0.08 s | 63 → 33 MiB |
+| `HT_B` (1280x720 4:4:4) | 3 | 0.82 s | 0.08 s | 52 → 29 MiB |
+| `PPI_B` (1280x720 4:2:0) | 33 | 0.77 s | 0.10 s | 148 → 112 MiB |
+| `MVRESIDC_A` / `_B` / `_C` | 9 each | 0.40 / 0.48 / 0.48 s | 0.07 s each | 104..114 → 84..86 MiB |
+| `Delta_QP_Chroma_QP_Offsets_A` | 2 | 0.34 s | 0.09 s | 51 → 22 MiB |
+| `Zero_and_One_Palette_Size_A` (1920x1080 4:4:4) | 1 | 0.22 s | 0.08 s | 34 → 26 MiB |
+| all 15 streams | 207 | 7.66 s | 1.34 s | |
+
+The general decode path is unchanged this round; its numbers on the
+same build, for reference (two clips written by a third-party encoder
+at its medium preset — a detailed fractal zoom, single slice, WPP,
+B-frames, SAO: 120 pictures of 1920x1080 at 2.8 MB and 60 of 3840x2160
+at 3.6 MB — one access unit per packet; the host was shared with other
+build jobs at a load average near 40 on 18 cores, so the threaded rows
+are medians of 5 wall times and understate an idle machine, and the
+serial row is CPU time):
+
+| | serial | 2 threads | 4 threads | 8 threads |
+| --- | --- | --- | --- | --- |
+| 1920x1080, pictures per second | 55 | 86 | 129 | 208 |
+| 1920x1080, peak RSS | 125 MiB | 154 MiB | 217 MiB | 294 MiB |
+| 3840x2160, pictures per second | 17 | 28 | 47 | 68 |
+| 3840x2160, peak RSS | 265 MiB | 446 MiB | 592 MiB | 888 MiB |
+
+| 12 MP still (4032x3024, 8-bit 4:2:0) | serial | 8 workers | peak RSS serial → 8 |
+| --- | --- | --- | --- |
+| decode, third-party encoder (WPP, 0.5 MB) | 0.24 s | 0.08 s | 67 → 82 MiB |
+| decode, this encoder (`ctb=64 wpp=1`, 0.5 MB) | 0.17 s | 0.07 s | 66 → 86 MiB |
+| encode, `mode=intra qp=30 ctb=64 wpp=1 still=1` (level-2 decision) | 31 s | 6.6 s | 252 → 277 MiB |
+
+Every budget produces the same bytes: one digest for the 1080p clip at
+1 / 2 / 4 / 8 threads, one encoded still at 1 and 8 workers.
+
+### Round 488: encoder speed, the thread budget, decoder kernels
+
+Everything in this section changes time and memory only: the encoder
+writes the same bytes and the decoder the same pictures as the
+previous release (a 43-stream encoder digest matrix — stills at every
+effort level, CTB size, tool set and sample layout, low-delay and
+hierarchical GOPs — a 69-stream decoder digest matrix, the golden pins
+and the conformance sets). Timings are wall clock on an 18-core Apple
+M-series host that was running other build jobs throughout (load
+average 15–30), old and new measured back to back under the same
+load; treat the ratios as the result and the absolute numbers as
+pessimistic.
+
+**Still / intra encoder.** The intra decision ran each of the 35 modes
+of every candidate block through the decode-side reference API (heap
+arrays per mode, availability per reference sample) and a
+matrix-product forward transform. It now gathers and substitutes a
+block's reference samples once into per-worker scratch, tests the
+§6.4.1 availability once per aligned neighbour block, and predicts,
+measures, transforms and reconstructs on fixed-size buffers through
+kernels specialised by block size; rollback snapshots come from a
+pool. 12 MP still (4032x3024, 8-bit 4:2:0), `mode=intra qp=30 ctb=64
+still=1`:
+
+| | previous release | now |
+| --- | --- | --- |
+| `wpp=1`, one worker | 28.1 s, 251 MiB | 6.6 s, 184 MiB |
+| `wpp=1`, eight workers | 5.6 s, 282 MiB | 1.2 s, 210 MiB |
+| no `wpp`, one worker | 44 s, 250 MiB (measured at a budget of eight, which it ignored) | 5.5 s, 184 MiB |
+| no `wpp`, 2 / 4 / 8 workers | as one worker | 3.0 / 1.8 / 1.1 s, 191 / 198 / 213 MiB |
+| no `wpp`, `rd=0`, one worker | 12.8 s | 2.4 s |
+
+**The thread budget.** A coding tree block's decisions read the
+picture state of its left, above-left, above and above-right
+neighbours and — only under RDOQ — the entropy contexts at its start.
+Without RDOQ nothing entropy-side enters a decision, so every
+single-tile picture (intra, P or B) is now decided in a wavefront
+under `ExecutionContext::threads` and emitted serially afterwards,
+`wpp` syntax or not; the bytes equal the serial pass at every budget.
+RDOQ streams still need `wpp` (each row then starts from the row
+above's stored contexts) or tiles to fan out, and CTU-level rate
+feedback stays serial. The working set shrank with it: the decision
+state hands its reconstruction planes over instead of copying them,
+and all-zero level arrays are released as each coding tree block is
+decided.
+
+**Inter encoder.** The integer motion search read every reference
+sample through two coordinate clamps and scanned its ±24 grid (625
+positions per prediction unit and reference) on a strided lattice; the
+quarter-sample refinement built each candidate on the heap. It now
+reads rows, gathers the scan's lattice once per unit into a dense
+window, abandons a scan position once its running cost reaches the
+best so far (the scan keeps the first minimum, so the choice is
+unchanged), and scores fractional candidates from a stack buffer.
+
+| `mode=inter qp=30 ctb=64` | previous release | now |
+| --- | --- | --- |
+| 1920x1080, IDR + 4 P, `wpp=1`, one worker | 0.16 pictures/s, 112 MiB | 0.64 pictures/s, 111 MiB |
+| 1920x1080, IDR + 4 P, `wpp=1`, eight workers | 0.71 pictures/s, 133 MiB | 2.33 pictures/s, 119 MiB |
+| 416x240, 17 pictures, one worker | 13.7 s | 3.4 s |
+
+The inter coder is still far from real time: the grid scan remains a
+brute-force pass per prediction unit (the units of one coding unit do
+not yet share their block sums), and the merge / skip candidates are
+still predicted through the general API.
+
+**Decoder kernels.** Motion compensation of pictures up to 12 bits
+runs at 16-bit intermediate precision (eight lanes per step, the 8-bit
+one-dimensional stages summed in 16 bits); the arithmetic decoding
+engine keeps `ivlOffset` together with up to 32 looked-ahead stream
+bits; a transformed block is scaled, transformed and shifted without
+intermediate heap arrays (a DC-only block is a fill); the scan tables
+are built once per process; the deblocking reference comparison no
+longer allocates; the SAO edge classification is branch-free. The two
+clips of the round-487 table (third-party encoder, medium preset;
+`examples/decode_bench`, one access unit per packet; best and median
+of seven alternating runs):
+
+| pictures per second (best of seven) | one thread | 2 threads | 4 threads | 8 threads |
+| --- | --- | --- | --- | --- |
+| 1920x1080, previous release | 64.1 | 101.7 | 160.4 | 246.9 |
+| 1920x1080, now | 70.5 (x1.10) | 109.6 | 173.9 | 276.5 (x1.12) |
+| 1920x1080, peak RSS now | 88 MiB | 127 MiB | 192 MiB | 277 MiB |
+| 3840x2160, previous release | 20.5 | 36.7 | 60.8 | 87.2 |
+| 3840x2160, now | 23.5 (x1.14) | 39.9 | 65.4 | 93.3 (x1.07) |
+| 3840x2160, peak RSS now | 266 MiB | 399 MiB | 622 MiB | 894 MiB |
+
+The medians of the same runs give x1.06 to x1.14 across the eight
+cells. The 12 MP stills of the round-487 table decode in 0.21 s
+(third-party encoder) and 0.15 s (this encoder) on one thread, from
+0.23 s and 0.17 s.
+
+The single-thread gain is well short of the 1.5x this round aimed
+for. The decode profile is flat after it — on the 1080p clip: motion
+compensation about a third, residual parsing and the arithmetic
+decoder a fifth, the inverse transform and residual assembly a tenth,
+deblocking and SAO a tenth, motion derivation 6 % — and what is left
+in each is structural rather than a slow kernel: the syntax tree is
+materialised per coding tree unit before reconstruction (level arrays
+per transform block, a residual plane per coding unit), and every
+prediction goes through an intermediate array even when it is a
+whole-sample copy.
 
 ## What's implemented
 
@@ -429,15 +721,47 @@ the bytes equal the serial decode for any budget
   re-attachment, flush-then-`Eof`); frames in, IDR keyframe packets
   out (`mode = "pcm"` lossless or `mode = "intra"` at a chosen QP).
   `make_decoder` / `make_encoder` are the direct factory endpoints.
+  The output description (`output_params`: conformance-cropped size,
+  pixel format, VUI frame rate / colour signal) is answered from the
+  parameter sets before the first frame; a new active SPS that changes
+  it is announced by one `Frame::StreamParams` event right before the
+  first frame of the new shape (old-shape frames still in the reorder
+  queue come out first), with `output_params_generation` moving by one
+  at the event — none for the first shape or for a new SPS of the same
+  shape, the same rule after `reset()` and while draining after
+  `flush()`. The encoder rejects the event (`Unsupported`): its SPS is
+  fixed at construction.
   Multi-layer streams: the extradata may be an `hvcC` record followed
   by an `lhvC` record (the non-base layers' parameter sets — what a
   layered HEIF `lhv1` item carries); the decoder options `layer=<id>`
   (that layer plus its reference layers, output alone), `view=<ViewId>`
-  and `ols=<idx>` pick the operating point, and without any the
+  and `ols=<idx>` pick the operating point, `layerset=<idx>` decodes
+  and outputs every layer of a layer set (a primary picture together
+  with an alpha / depth auxiliary layer the output layer sets leave
+  out), and without any the
   highest output layer set is decoded with every output layer emitted
   — the frames of one access unit consecutively, base view first
   (`DecodedFrame::layer_id` / `view_id` / `au_index` on the direct
-  API; the core `VideoFrame` carries no layer tag yet).
+  API; through the registry each `VideoFrame` carries its
+  `LayerIdentity` — layer, view, access unit — and `output_params`
+  lists the stream's layers as `CodecParameters::layers` with their
+  views and reference layers). The width / height / pixel format
+  `output_params` states for a multi-layer stream are those of its
+  **highest output layer** (the highest `nuh_layer_id` the target
+  output layer set outputs — the layer selected by `layer=` / `view=`
+  when one is); frames of a lower output layer keep their own plane
+  geometry, and alternating between layers inside an access unit
+  sequence is not a change. A layer entered at a non-IRAP picture is
+  decoded (F.8.1.7 generated pictures standing in for the references
+  it never decoded) but, per F.8.1.6, not output until its next IRAP
+  picture initializes it; the `output_uninitialized_layers` option
+  (`SequenceDecoder::set_output_uninitialized_layers`,
+  `H265DecoderOptions::with_output_uninitialized_layers` with
+  `make_decoder_with_options`) outputs those pictures too — what a
+  layered image item whose enhancement picture is a non-IRAP picture
+  needs. A stream with an external base layer
+  (`vps_base_layer_internal_flag` 0, F.8.1.8 hybrid scalability) takes
+  its base pictures from `SequenceDecoder::set_external_base_layer`.
 * **Hostile input never panics** (round 474, from a crash a HEIF
   container fuzzer handed this crate): the §9.3.3.3 Exp-Golomb reader
   reports a runaway prefix or a value past `u32` as
@@ -456,11 +780,18 @@ the bytes equal the serial decode for any budget
   `log2_max_transform_skip_block_size_minus2`, `SliceQpY`). The
   registry decoder reaches its flushed state even when the last
   picture fails, so `receive_frame` answers `Eof` rather than
-  `NeedMore` forever. Three fuzz targets run nightly: `parse_annexb`
+  `NeedMore` forever. A VPS / SPS / PPS whose RBSP stops right before
+  its extension gate (§7.2 `more_rbsp_data( )` FALSE at
+  `vps_extension_flag` / `sps_extension_present_flag` /
+  `pps_extension_present_flag`) decodes with the gate taken as 0.
+  Five fuzz targets run nightly: `parse_annexb`
   (parameter sets, slice headers, SEI), `decode_residual` (§7.3.8.11
-  on a bin stream) and `hvcc_decode` (the HEIF / ISO-BMFF carriage —
+  on a bin stream), `hvcc_decode` (the HEIF / ISO-BMFF carriage —
   `hvcC` record + length-prefixed access unit — through the registry
-  decoder, seeded with real-world stills and inter-coded GOPs);
+  decoder, seeded with real-world stills and inter-coded GOPs),
+  `layered_decode` (multi-layer streams under the layer-selection and
+  output options) and `encode_budget` (the encoder on one worker
+  against several — same bytes — and its stream through the decoder);
   `tests/hostile_cabac.rs` pins every input they found.
 * **Headers** — VPS / SPS / PPS (§7.3.2, incl. range + SCC extension
   bodies), VUI + HRD (§E.2), SEI (§7.3.5 framing; typed §D.2
@@ -510,39 +841,57 @@ and ~985 unit tests.
 ## Not yet implemented
 
 * Encoder tools beyond the current set: SCC-tool (palette / IBC /
-  ACT) encoding; the WPP wavefront fans out single-tile pictures only
-  (tiled pictures fan out per tile) and not under CTU-level rate
-  feedback; CTU-level rate feedback and the quantization / hierarchy
+  ACT) encoding; the wavefront fans out single-tile pictures only
+  (tiled pictures fan out per tile), not under CTU-level rate
+  feedback, and under RDOQ only for `wpp` streams; CTU-level rate feedback and the quantization / hierarchy
   tools ride only the quadtree coder. (Intra `PART_NxN`
   above `MinCbSizeY` is not a gap: §7.3.8.5 codes `part_mode` for
   intra CUs only at `MinCbLog2SizeY`, and the quadtree's split-CU
   path covers that geometry.)
-* Multi-layer corners: Annex H colour-gamut scalability (the
-  H.8.1.4.4 colour mapping process) is parsed but refused at decode;
-  Annex I 3D-HEVC (depth / `sps_3d_extension( )`) stays opaque;
-  `alt_output_layer_flag` and the independent non-base layer rewriting
-  process (F.10.2) are not applied; the SHVC resampling path and the
-  `poc_reset_*` machinery have no black-box oracle on this machine
-  (only the MV-HEVC path is validated against a reference decoder).
-* Deep layouts on the inter modes: 10 / 12-bit, 4:2:2 / 4:4:4 and
-  monochrome code intra-only (`pcm` / `intra`); the low-delay and
-  pyramid coders stay 8-bit 4:2:0. 16-bit grey is PCM-only (the 16-bit
-  RExt rows need the extended-precision tools). An odd-sized 4:2:0 /
-  4:2:2 picture crops to its even rounding in the subsampled
-  dimension (the container's clean aperture carries the odd last
-  column / row).
-* Still-picture encoder speed: the level-2 mode decision is ~2x the
-  level-0 time serially (38 s for a 12 MP still; 7.5 s on 8 workers
-  with `wpp`) against ~1 s for the third-party encoder's
-  multi-threaded default preset — no SIMD. Encoder memory: the 12 MP
-  wavefront encode peaks at 459 MiB on 8 workers (391 MiB serial;
-  777 / 579 at the start of round 464) — every worker still holds a
-  whole-picture `EncState` whose untouched rows stay unmapped; a
-  row-window state per worker is the next step.
-* Decoder parallelism covers WPP pictures (wavefront), tiled pictures
-  (per tile) and the in-loop filters of every picture; pictures with
-  WPP inside tiles, SCC palette / current-picture referencing or
-  chroma QP offset lists parse serially (parallel filters only).
+* Multi-layer corners: Annex I 3D-HEVC (depth /
+  `sps_3d_extension( )`) stays opaque; `alt_output_layer_flag` and the
+  independent non-base layer rewriting process (F.10.2) are not
+  applied. Auxiliary layers (alpha, depth) decode as ordinary layers:
+  an output layer set outputs them when it selects them, the
+  layer-set target outputs them with their primary layer. The alpha
+  channel information SEI message is decoded
+  (`sei::AlphaChannelInfo`, with the F.14.3.8 interpretation value of
+  a sample) but blending is the display's job; the depth
+  representation and overlay SEI messages stay opaque payloads. A lower output layer's size / format is not stated
+  anywhere at the stream level (core's `LayerInfo` carries no
+  per-layer shape): `output_params` describes the highest output
+  layer only.
+* 16-bit grey is PCM-only (the 16-bit RExt rows need the
+  extended-precision tools); the lossy coders take 8..=12-bit
+  samples. An odd-sized 4:2:0 / 4:2:2 picture crops to its even
+  rounding in the subsampled dimension (the container's clean
+  aperture carries the odd last column / row). The historical
+  one-CU-per-CTB inter coder (no `ctb` option) stays 8-bit 4:2:0;
+  every deeper layout routes through the quadtree coder.
+* Still-picture encoder speed (round 488 numbers above): a 12 MP
+  still at the level-2 mode decision takes about 6 s on one worker
+  and about 1.1 s on eight, against ~1 s for the third-party
+  encoder's multi-threaded default preset; the kernels are plain
+  auto-vectorised Rust, and the rough mode search still predicts and
+  measures all 35 modes of every candidate block. Encoder memory:
+  each wavefront worker holds a **row window** (the CTB row it
+  decides plus the row above), and the 12 MP encode peaks at 184 MiB
+  on one worker and 210 MiB on eight; what remains is the picture's
+  decided CU plans with their non-zero coefficient levels (32-bit),
+  the widened input and the output planes. RDOQ streams fan out only
+  with `wpp` or tiles.
+* Inter encoder speed: under one picture per second at 1920x1080 on
+  one worker (round 488 numbers above).
+* Decoder parallelism is frame-level for sequences (tolerant and
+  multi-layer decodes stay per picture); a picture referencing itself
+  (SCC current-picture referencing) filters after its last CTU. In
+  place (a still, the last picture of a flush) it covers WPP pictures
+  (wavefront), tiled pictures (per tile) and the in-loop filters;
+  pictures with WPP inside tiles, SCC palette / current-picture
+  referencing or chroma QP offset lists parse serially there (parallel
+  filters only). Each picture in flight keeps a copy of its published
+  rows while a picture in flight still reads it ; the 1080p clip
+  peaks at about 305 MB on 8 threads against 95 MB serial.
 * Known corner: on the §8.7.3.2 SAO cross-slice neighbour rule with
   heterogeneous per-slice flags, a black-box reference decoder
   consults the current sample's slice flag where the spec text (both
@@ -555,18 +904,6 @@ and ~985 unit tests.
   (The r413/r437 "±1 chroma artifact under investigation" notes are
   retired: the divergence was the round-444 §8.5.4.3 phantom
   stacked-half bug, and `ExplicitRdpcm_A` is now byte-exact.)
-* Official-corpus families not yet byte-exact (the 15 SCC streams):
-  every SCC bitstream parses end to end (round 444 closed the
-  §7.3.8.10 ACT-gate CABAC desync), and the decoded pictures are
-  visually clean, but reconstruction diverges from the published
-  per-frame hashes starting at the first picture — before the loop
-  filters, in pictures whose only non-validated tools are intra
-  block copy and the SCC glue. Round-444 elimination notes: the
-  §8.5.3.3.3 MC math, eq. 8-124/8-125 merge rounding, chroma-QP /
-  scaling-list / WP paths and the loop-filter stages all self-check
-  clean against the Recommendation text; localizing further needs
-  per-region ground truth that the corpus sidecars (whole-plane
-  MD5s) do not provide.
 
 ## License
 

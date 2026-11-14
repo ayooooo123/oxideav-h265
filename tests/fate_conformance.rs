@@ -142,7 +142,9 @@ fn check(path: &Path, dir: &Path) -> Result<(), String> {
 fn sony_oversized_transform_skip_threshold_decodes_bit_exact() {
     let fate = std::env::var_os("FATE_SUITE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("projects/fate-suite"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join("projects/fate-suite")
+        });
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/hevc-sony-oracle");
     fs::create_dir_all(&dir).unwrap();
     check(
@@ -355,10 +357,18 @@ fn split_access_units(data: &[u8]) -> Vec<usize> {
     let mut au_starts: Vec<usize> = Vec::new();
     let mut in_ps = false;
     for &off in &starts[..starts.len() - 1] {
-        let sc = if data[off..].starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+        let sc = if data[off..].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else {
+            3
+        };
         let nal_type = (data[off + sc] >> 1) & 0x3f;
         let rbsp = &data[off + sc + 2..];
-        let first = if !rbsp.is_empty() { (rbsp[0] >> 7) & 1 } else { 0 };
+        let first = if !rbsp.is_empty() {
+            (rbsp[0] >> 7) & 1
+        } else {
+            0
+        };
         if nal_type == 32 || nal_type == 35 {
             au_starts.push(off);
             in_ps = true;
@@ -400,15 +410,22 @@ fn decode_from_midstream_cra_after_reset_matches_ffmpeg() {
         .filter(|(pts, _)| *pts >= cra_target_pts)
         .map(|(pts, hash)| (Some(pts), hash))
         .collect();
-    assert!(!expected.is_empty(), "FFmpeg produced output frames from CRA");
+    assert!(
+        !expected.is_empty(),
+        "FFmpeg produced output frames from CRA"
+    );
 
     let data = fs::read(&hevc_path).unwrap();
     let au_starts = split_access_units(&data);
-    assert_eq!(au_starts.len() - 1, packet_info.len(), "AU count matches packet count");
+    assert_eq!(
+        au_starts.len() - 1,
+        packet_info.len(),
+        "AU count matches packet count"
+    );
 
     // Create decoder, decode initial GOP before CRA, then reset().
-    let mut decoder = oxideav_h265::make_decoder(&CodecParameters::video("h265".into()))
-        .expect("make_decoder");
+    let mut decoder =
+        oxideav_h265::make_decoder(&CodecParameters::video("h265".into())).expect("make_decoder");
 
     for idx in 0..cra_idx {
         let au = &data[au_starts[idx]..au_starts[idx + 1]];
@@ -484,8 +501,8 @@ fn untimed_b_frame_pair_packets_produce_none_pts_frames() {
     let au_starts = split_access_units(&data);
     assert_eq!(au_starts.len() - 1, packet_info.len());
 
-    let mut decoder = oxideav_h265::make_decoder(&CodecParameters::video("h265".into()))
-        .expect("make_decoder");
+    let mut decoder =
+        oxideav_h265::make_decoder(&CodecParameters::video("h265".into())).expect("make_decoder");
     let mut actual = Vec::new();
 
     for idx in 0..packet_info.len() {
@@ -535,8 +552,8 @@ fn two_access_units_in_one_packet_attaches_pts_only_to_first_au() {
         })
         .collect();
 
-    let mut decoder = oxideav_h265::make_decoder(&CodecParameters::video("h265".into()))
-        .expect("make_decoder");
+    let mut decoder =
+        oxideav_h265::make_decoder(&CodecParameters::video("h265".into())).expect("make_decoder");
     let mut actual = Vec::new();
 
     let mut idx = 0;
@@ -612,7 +629,10 @@ fn eos_nal_before_third_cra_drops_prior_pictures_and_preserves_pts() {
     // Assert the oracle md5s are unique.
     let mut unique_hashes = std::collections::HashSet::new();
     for (_, h) in &all_expected {
-        assert!(unique_hashes.insert(h.clone()), "oracle hashes must be unique");
+        assert!(
+            unique_hashes.insert(h.clone()),
+            "oracle hashes must be unique"
+        );
     }
 
     let expected: Vec<(Option<i64>, String)> = all_expected
@@ -621,8 +641,8 @@ fn eos_nal_before_third_cra_drops_prior_pictures_and_preserves_pts() {
         .map(|(pts, h)| (Some(pts), h))
         .collect();
 
-    let mut decoder = oxideav_h265::make_decoder(&CodecParameters::video("h265".into()))
-        .expect("make_decoder");
+    let mut decoder =
+        oxideav_h265::make_decoder(&CodecParameters::video("h265".into())).expect("make_decoder");
     let mut actual = Vec::new();
     for pkt in &packets {
         decoder.send_packet(pkt).expect("send packet");
@@ -673,8 +693,8 @@ fn mvhevc_both_views_of_access_unit_carry_that_access_unit_pts() {
     au.push(data.len());
     assert_eq!(au.len() - 1, 3, "three access units in MV-HEVC stream");
 
-    let mut decoder = oxideav_h265::make_decoder(&CodecParameters::video("h265".into()))
-        .expect("make_decoder");
+    let mut decoder =
+        oxideav_h265::make_decoder(&CodecParameters::video("h265".into())).expect("make_decoder");
     let mut actual_pts = Vec::new();
     for (n, w) in au.windows(2).enumerate() {
         let mut pkt = Packet::new(0, TimeBase::new(1, 25), data[w[0]..w[1]].to_vec());
@@ -691,16 +711,15 @@ fn mvhevc_both_views_of_access_unit_carry_that_access_unit_pts() {
 
     // Output order is POC order within CVS: AU 0 (POC 0), AU 2 (POC 1), AU 1 (POC 2).
     // Both views (layer 0 and layer 1) of each AU must carry that AU's packet PTS.
-    let expected_pts = vec![
-        Some(0),
-        Some(0),
-        Some(20),
-        Some(20),
-        Some(10),
-        Some(10),
-    ];
-    assert_eq!(actual_pts, expected_pts, "both views of each AU must carry that AU's PTS");
+    let expected_pts = vec![Some(0), Some(0), Some(20), Some(20), Some(10), Some(10)];
+    assert_eq!(
+        actual_pts, expected_pts,
+        "both views of each AU must carry that AU's PTS"
+    );
     for pair in actual_pts.chunks(2) {
-        assert_eq!(pair[0], pair[1], "both views in one AU must share the same PTS");
+        assert_eq!(
+            pair[0], pair[1],
+            "both views in one AU must share the same PTS"
+        );
     }
 }

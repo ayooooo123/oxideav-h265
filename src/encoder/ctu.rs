@@ -40,10 +40,10 @@
 //! deferred-chroma 4x4 leaves, §7.3.8.14 `delta_qp( )` once per
 //! quantization group).
 
-use crate::availability::{PictureTiling, TilingParams, MODE_INTRA};
+use crate::availability::{MODE_INTRA, PictureTiling, TilingParams};
 use crate::binarization::{
-    cbf_cb_ctx_inc, cbf_cr_ctx_inc, cbf_luma_ctx_inc, cu_skip_flag_ctx_inc,
-    intra_luma_cand_mode_list, split_cu_flag_ctx_inc, split_transform_flag_ctx_inc, CuPredMode,
+    CuPredMode, cbf_cb_ctx_inc, cbf_cr_ctx_inc, cbf_luma_ctx_inc, cu_skip_flag_ctx_inc,
+    intra_luma_cand_mode_list, split_cu_flag_ctx_inc, split_transform_flag_ctx_inc,
 };
 use crate::cabac::init_type;
 use crate::ctx_init::SliceContexts;
@@ -51,35 +51,37 @@ use crate::deblock::{DeblockCu, DeblockCuDesc, DeblockCuParams, TransformSplit};
 use crate::encoder::bitwriter::BitWriter;
 use crate::encoder::cabac::CabacEncoder;
 use crate::encoder::inter::{
-    amvp_search, bin_part_mode, blit, choose_pu, encode_merge_idx, encode_pu_syntax_at,
-    entry_point_offsets, extract, merge_pu, part_is_amp, part_is_horizontal, predict_block_wp,
-    store, sub_block, write_entry_points, FrameRecon, FrameStats, PuChooseCtx, PuSyntax, RefPlanes,
-    SliceLfSignalling, SliceSpec, YuvFrame,
+    FrameStats, PuChooseCtx, PuSyntax, RefPlanes, SliceLfSignalling, SliceSpec, WideRecon,
+    YuvFrameWide, amvp_search, bin_part_mode, blit, choose_pu, encode_merge_idx,
+    encode_pu_syntax_at, entry_point_offsets, extract, extract_rect, merge_pu, part_is_amp,
+    part_is_horizontal, predict_block_wp, store, store_rect, sub_block, write_entry_points,
 };
 use crate::encoder::intra::{
-    encode_cu_qp_delta, forward_transform_bd, rate_proxy, IntraEncodeError, IntraEncodedAu,
-    IntraEncodedAuWide, SpsCfg,
+    IntraEncodeError, IntraEncodedAu, IntraEncodedAuWide, SpsCfg, encode_cu_qp_delta,
+    forward_transform_bd, rate_proxy,
 };
 use crate::encoder::loopfilter::{
-    encode_sao_ctb_fmt, filter_frame, FilterInput, LoopFilterCfg, TreeLayout,
+    FilterInput, LoopFilterCfg, TreeLayout, encode_sao_ctb_fmt, filter_frame,
 };
 use crate::encoder::pcm::TileGrid;
-use crate::encoder::quant::{quantize_tb, scaling_lists_for, RdoqModel, TbQuant};
+use crate::encoder::quant::{RdoqModel, TbQuant, quantize_tb, scaling_lists_for};
 use crate::encoder::residual::encode_residual_coding;
 use crate::encoder::sample::{Sample, SampleFmt};
 use crate::inter_recon::SliceWpTables;
 use crate::intra_mode_field::{IntraModeField, Neighbour};
-use crate::intra_pred::{
-    intra_predict_with_substitution, Component as PredComponent, IntraPredParams,
-    MarkedReferenceSamples,
-};
+use crate::intra_pred::Component as PredComponent;
 use crate::motion::{MotionCell, MotionField};
-use crate::pu_mv::{pu_partitions, resolve_pu_motion, PartMode, PuGeometry, PuMotion, PuMvContext};
-use crate::residual::{residual_coding_scan_idx, ResidualCodingParams};
+use crate::pu_mv::{PartMode, PuGeometry, PuMotion, PuMvContext, pu_partitions, resolve_pu_motion};
+use crate::residual::{ResidualCodingParams, residual_coding_scan_idx};
 use crate::scaling_list::{ScalingFactorMatrix, ScalingFactors};
 use crate::scan::ScanIdx;
 use crate::slice_data::SaoCtbParams;
-use crate::transform::{forward_dst4_1d, residual_block, BlockParams, Component, PredMode};
+use crate::transform::{BlockParams, Component, PredMode, forward_dst4_1d, residual_block};
+
+mod fast;
+mod fast_dsp;
+pub(crate) use fast_dsp::HalfPel;
+use fast_dsp::{self as dsp, MAXB};
 
 /// `MaxNumMergeCand` (§7.4.7.1) — `five_minus_max_num_merge_cand = 0`.
 const MAX_MERGE: usize = 5;
@@ -135,6 +137,12 @@ pub struct TreeCfg {
     /// 2 above, plus the most-probable mode) each coded for real
     /// through the RD-elected RQT, the cheapest kept.
     pub intra_rd: u8,
+    /// Decision speed: 0 = the rate-distortion search below; 1 = the
+    /// speed-first decisions of [`fast`] (32 / 16 / 8 CUs with one
+    /// TU each, SATD-pruned candidates, a single deblocking pass at
+    /// zero offsets). 4:2:0 pictures only; other layouts keep the
+    /// search.
+    pub speed: u8,
 }
 
 /// A tile grid for [`TreeCfg`]: uniform spacing, or explicit
@@ -248,7 +256,20 @@ impl TreeCfg {
             wpp: false,
             tiles: TileLayout::single(),
             intra_rd: 0,
+            speed: 0,
         })
+    }
+
+    /// Select the decision speed (see [`Self::speed`]); speed 1 also
+    /// sets both residual-quadtree depths to 0 (one TU per CU).
+    #[must_use]
+    pub fn with_speed(mut self, speed: u8) -> Self {
+        self.speed = speed.min(1);
+        if self.speed > 0 {
+            self.th_depth_intra = 0;
+            self.th_depth_inter = 0;
+        }
+        self
     }
 
     /// Switch wavefront parallel processing signalling on / off.
@@ -309,6 +330,34 @@ impl TreeCfg {
     #[must_use]
     pub fn with_sign_hiding(mut self, on: bool) -> Self {
         self.sign_hiding = on;
+        self
+    }
+
+    /// This configuration for a `width x height` picture: a tile grid
+    /// the picture cannot hold (more columns / rows than coding tree
+    /// blocks, or explicit spans past the edge) falls back to a single
+    /// tile. The parameter sets, the slice coder and the entry points
+    /// must all read the fitted configuration — a PPS announcing a
+    /// grid the slice data does not follow is not decodable.
+    #[must_use]
+    pub(crate) fn fit_tiles(mut self, width: usize, height: usize) -> Self {
+        let ctb = 1usize << self.ctb_log2;
+        let ctbs_x = width.div_ceil(ctb) as u32;
+        let ctbs_y = height.div_ceil(ctb) as u32;
+        let params = self.tiles.params();
+        let fits = u32::from(self.tiles.cols) <= ctbs_x
+            && u32::from(self.tiles.rows) <= ctbs_y
+            && (self.tiles.uniform
+                || (params
+                    .column_width_minus1
+                    .iter()
+                    .map(|w| w + 1)
+                    .sum::<u32>()
+                    < ctbs_x
+                    && params.row_height_minus1.iter().map(|h| h + 1).sum::<u32>() < ctbs_y));
+        if !fits {
+            self.tiles = TileLayout::single();
+        }
         self
     }
 
@@ -471,7 +520,50 @@ enum CuNode {
     Split(Box<[Option<CuNode>; 4]>),
 }
 
+impl TuNode {
+    /// Release the level vectors that hold no coefficient: a decided
+    /// block whose levels are all zero is read only through its (clear)
+    /// cbf, which an empty vector answers the same.
+    fn release_zero_levels(&mut self) {
+        fn release(v: &mut Vec<i32>) {
+            if !v.is_empty() && !TuNode::any_nonzero(v) {
+                *v = Vec::new();
+            }
+        }
+        match self {
+            TuNode::Leaf { y, cb, cr } => {
+                release(y);
+                release(cb);
+                release(cr);
+            }
+            TuNode::Split { children, cb, cr } => {
+                release(cb);
+                release(cr);
+                for child in children.iter_mut() {
+                    child.release_zero_levels();
+                }
+            }
+        }
+    }
+}
+
 impl CuNode {
+    /// [`TuNode::release_zero_levels`] over a decided CTB.
+    fn release_zero_levels(&mut self) {
+        match self {
+            CuNode::Leaf(cu) => {
+                if let Some(tree) = cu.tree.as_mut() {
+                    tree.release_zero_levels();
+                }
+            }
+            CuNode::Split(children) => {
+                for child in children.iter_mut().flatten() {
+                    child.release_zero_levels();
+                }
+            }
+        }
+    }
+
     fn for_each_cu<'a>(&'a self, f: &mut dyn FnMut(&'a CuCoded)) {
         match self {
             CuNode::Leaf(cu) => f(cu),
@@ -509,8 +601,8 @@ struct SliceCtx<'a> {
     ctu_rc: Option<u64>,
     b_slice: bool,
     intra_slice: bool,
-    refs_l0: &'a [RefPlanes],
-    refs_l1: &'a [RefPlanes],
+    refs_l0: &'a [RefPlanes<'a>],
+    refs_l1: &'a [RefPlanes<'a>],
     mv_ctx: Option<&'a PuMvContext<'a>>,
     two_sided: bool,
     tiling: &'a PictureTiling,
@@ -521,8 +613,8 @@ struct SliceCtx<'a> {
     wp: Option<&'a SliceWpTables>,
     /// Motion-search reference planes (luma-weighted copies under
     /// weighted prediction; else the reference planes themselves).
-    me_refs_l0: &'a [RefPlanes],
-    me_refs_l1: &'a [RefPlanes],
+    me_refs_l0: &'a [RefPlanes<'a>],
+    me_refs_l1: &'a [RefPlanes<'a>],
     /// Pass-1 worker budget (tiles decided in parallel; 1 = serial).
     threads: usize,
     /// `pps_cb_qp_offset == pps_cr_qp_offset`.
@@ -599,7 +691,7 @@ impl SliceCtx<'_> {
     fn row_start_in_tile(&self, ts: usize) -> bool {
         let rs = self.ctb_rs(ts) as u32;
         let w = self.ctbs_x() as u32;
-        rs % w == 0
+        rs.is_multiple_of(w)
             || self.tiling.tile_id(self.tiling.ctb_addr_rs_to_ts(rs - 1))
                 != self.tiling.tile_id(ts as u32)
     }
@@ -662,27 +754,66 @@ pub(crate) struct ReconPlanes {
     /// Empty for monochrome.
     pub cb: Vec<u16>,
     pub cr: Vec<u16>,
+    /// First picture luma row the planes store (0 = whole picture):
+    /// a wavefront worker's row window keeps just the CTB row it
+    /// decides plus the row above (the §8.4.4.2 reference samples
+    /// and the merge / AMVP neighbourhood never reach further up).
+    y_origin: usize,
+    /// `y_origin / SubHeightC`.
+    c_origin: usize,
 }
 
 impl ReconPlanes {
-    fn new(fmt: &SampleFmt, width: usize, height: usize) -> Self {
-        let (cw, ch) = fmt.chroma_dims(width, height);
+    /// Planes for picture luma rows `y_origin .. y_origin + rows`
+    /// (full width), addressed in picture coordinates through
+    /// [`Self::ly`] / [`Self::cy`].
+    fn new_band(
+        fmt: &SampleFmt,
+        width: usize,
+        height: usize,
+        y_origin: usize,
+        rows: usize,
+    ) -> Self {
+        debug_assert!(y_origin + rows <= height, "band past the picture");
+        let (_, sh) = fmt.sub_wh();
+        let (cw, _) = fmt.chroma_dims(width, height);
+        let (crows, c_origin) = if fmt.has_chroma() {
+            (rows / sh, y_origin / sh)
+        } else {
+            (0, 0)
+        };
         Self {
-            y: vec![0; width * height],
-            cb: vec![0; cw * ch],
-            cr: vec![0; cw * ch],
+            y: vec![0; width * rows],
+            cb: vec![0; cw * crows],
+            cr: vec![0; cw * crows],
+            y_origin,
+            c_origin,
         }
     }
 
-    /// Narrow to the 8-bit [`FrameRecon`] of the inter coders (every
-    /// value is already `<= 255` on an 8-bit picture).
-    fn into_frame_recon(self) -> FrameRecon {
-        let narrow = |v: Vec<u16>| -> Vec<u8> { v.into_iter().map(|s| s as u8).collect() };
-        FrameRecon {
-            y: narrow(self.y),
-            cb: narrow(self.cb),
-            cr: narrow(self.cr),
+    /// Band-local luma row of picture luma row `y`.
+    #[inline]
+    fn ly(&self, y: usize) -> usize {
+        debug_assert!(y >= self.y_origin, "luma row above the band");
+        y - self.y_origin
+    }
+
+    /// Band-local chroma row of picture chroma row `cy`.
+    #[inline]
+    fn cy(&self, cy: usize) -> usize {
+        debug_assert!(cy >= self.c_origin, "chroma row above the band");
+        cy - self.c_origin
+    }
+
+    /// The inter coders' [`WideRecon`] (no motion field yet).
+    fn into_wide_recon(self) -> WideRecon {
+        debug_assert_eq!(self.y_origin, 0, "a band is not a picture");
+        WideRecon {
+            y: self.y,
+            cb: self.cb,
+            cr: self.cr,
             motion_field: None,
+            halfpel: std::sync::OnceLock::new(),
         }
     }
 }
@@ -702,31 +833,94 @@ struct EncState {
     /// Per-4x4-cell `cu_skip_flag`.
     skip: Vec<u8>,
     w_cells: usize,
+    /// Rows of 4x4 cells the window stores.
     h_cells: usize,
+    /// Rows of 4x4 cells in the picture.
+    pic_h_cells: usize,
+    /// First picture cell row of the window.
+    cell_origin: usize,
     /// The RDOQ rate model for the CTB being decided (the shadow
     /// emission's residual context states at the CTB start); `None`
     /// when RDOQ is off.
     rdoq_model: Option<RdoqModel>,
+    /// Block buffers the transform-block coders and mode searches
+    /// reuse (one set per state, i.e. per worker).
+    scratch: Box<TbScratch>,
+    /// Released rollback snapshots, kept for their buffers
+    /// ([`Self::snapshot`] / [`Self::recycle`]).
+    snap_pool: Vec<Snap>,
+}
+
+/// Reusable `n`x`n` sample buffers of one worker: a block's source
+/// samples, its prediction, its reconstruction and its intra
+/// reference samples. Every user writes
+/// the `[..n * n]` prefix it then reads, so nothing is cleared between
+/// uses.
+struct TbScratch {
+    src: [i32; MAXB * MAXB],
+    pred: [i32; MAXB * MAXB],
+    recon: [u16; MAXB * MAXB],
+    /// The reference samples of the block being predicted.
+    refs: IntraRefs,
+}
+
+impl TbScratch {
+    fn boxed() -> Box<Self> {
+        Box::new(Self {
+            src: [0; MAXB * MAXB],
+            pred: [0; MAXB * MAXB],
+            recon: [0; MAXB * MAXB],
+            refs: IntraRefs::empty(),
+        })
+    }
 }
 
 impl EncState {
     fn new(fmt: &SampleFmt, width: usize, height: usize, ctb_log2: u32) -> Self {
+        Self::new_band(fmt, width, height, ctb_log2, 0, height)
+    }
+
+    /// The state of picture luma rows `y_origin .. y_origin + rows`
+    /// only (a wavefront worker's row window); every accessor takes
+    /// picture coordinates, rows outside the window read as
+    /// "not coded" and are never written.
+    fn new_band(
+        fmt: &SampleFmt,
+        width: usize,
+        height: usize,
+        ctb_log2: u32,
+        y_origin: usize,
+        rows: usize,
+    ) -> Self {
         let w_cells = width.div_ceil(4);
-        let h_cells = height.div_ceil(4);
+        let h_cells = rows.div_ceil(4);
         Self {
-            recon: ReconPlanes::new(fmt, width, height),
-            field: MotionField::new(width, height),
-            modes: IntraModeField::new(width, height, ctb_log2),
+            recon: ReconPlanes::new_band(fmt, width, height, y_origin, rows),
+            field: MotionField::new_band(width, height, y_origin, rows),
+            modes: IntraModeField::new_band(width, height, ctb_log2, y_origin, rows),
             ct_depth: vec![-1; w_cells * h_cells],
             skip: vec![0; w_cells * h_cells],
             w_cells,
             h_cells,
+            pic_h_cells: height.div_ceil(4),
+            cell_origin: y_origin / 4,
             rdoq_model: None,
+            scratch: TbScratch::boxed(),
+            snap_pool: Vec::new(),
         }
     }
 
+    /// Whether 4x4-cell row `by` lies inside the stored window.
+    #[inline]
+    fn cell_row_in_band(&self, by: usize) -> bool {
+        by >= self.cell_origin && by < self.cell_origin + self.h_cells
+    }
+
+    /// Index of the 4x4 cell holding luma sample `(x, y)` (the row
+    /// must lie inside the window).
     fn cell(&self, x: usize, y: usize) -> usize {
-        (y / 4) * self.w_cells + x / 4
+        debug_assert!(self.cell_row_in_band(y / 4), "cell row outside the band");
+        (y / 4 - self.cell_origin) * self.w_cells + x / 4
     }
 
     /// `(value, available)` cell reads for the §9.3.4.2.2 ctxIncs.
@@ -735,15 +929,16 @@ impl EncState {
             Neighbour::Left => (x0 as i64 - 1, y0 as i64),
             Neighbour::Above => (x0 as i64, y0 as i64 - 1),
         };
-        if x < 0 || y < 0 || x >= (self.w_cells * 4) as i64 || y >= (self.h_cells * 4) as i64 {
+        if x < 0
+            || y < 0
+            || x >= (self.w_cells * 4) as i64
+            || y >= (self.pic_h_cells * 4) as i64
+            || !self.cell_row_in_band(y as usize / 4)
+        {
             return (0, false);
         }
         let d = self.ct_depth[self.cell(x as usize, y as usize)];
-        if d < 0 {
-            (0, false)
-        } else {
-            (d as u32, true)
-        }
+        if d < 0 { (0, false) } else { (d as u32, true) }
     }
 
     fn nb_skip(&self, x0: usize, y0: usize, nb: Neighbour) -> (u8, bool) {
@@ -751,7 +946,12 @@ impl EncState {
             Neighbour::Left => (x0 as i64 - 1, y0 as i64),
             Neighbour::Above => (x0 as i64, y0 as i64 - 1),
         };
-        if x < 0 || y < 0 || x >= (self.w_cells * 4) as i64 || y >= (self.h_cells * 4) as i64 {
+        if x < 0
+            || y < 0
+            || x >= (self.w_cells * 4) as i64
+            || y >= (self.pic_h_cells * 4) as i64
+            || !self.cell_row_in_band(y as usize / 4)
+        {
             return (0, false);
         }
         let c = self.cell(x as usize, y as usize);
@@ -764,17 +964,19 @@ impl EncState {
 
     fn fill_cells(&mut self, x0: usize, y0: usize, n: usize, depth: i8, skip: u8) {
         let bx1 = ((x0 + n).min(self.w_cells * 4)).div_ceil(4);
-        let by1 = ((y0 + n).min(self.h_cells * 4)).div_ceil(4);
+        let by1 = ((y0 + n).min(self.pic_h_cells * 4)).div_ceil(4);
         for by in y0 / 4..by1 {
+            let row = (by - self.cell_origin) * self.w_cells;
             for bx in x0 / 4..bx1 {
-                self.ct_depth[by * self.w_cells + bx] = depth;
-                self.skip[by * self.w_cells + bx] = skip;
+                self.ct_depth[row + bx] = depth;
+                self.skip[row + bx] = skip;
             }
         }
     }
 }
 
 /// A rectangular rollback snapshot of the encoder state.
+#[derive(Default)]
 struct Snap {
     x0: usize,
     y0: usize,
@@ -790,10 +992,24 @@ struct Snap {
 
 fn rect_copy<T: Copy>(plane: &[T], pw: usize, x0: usize, y0: usize, w: usize, h: usize) -> Vec<T> {
     let mut out = Vec::with_capacity(w * h);
+    rect_copy_into(&mut out, plane, pw, x0, y0, w, h);
+    out
+}
+
+/// [`rect_copy`] into a reused buffer.
+fn rect_copy_into<T: Copy>(
+    out: &mut Vec<T>,
+    plane: &[T],
+    pw: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) {
+    out.clear();
     for j in 0..h {
         out.extend_from_slice(&plane[(y0 + j) * pw + x0..(y0 + j) * pw + x0 + w]);
     }
-    out
 }
 
 fn rect_paste<T: Copy>(
@@ -811,7 +1027,17 @@ fn rect_paste<T: Copy>(
 }
 
 impl EncState {
-    fn snapshot(&self, ctx: &SliceCtx<'_>, x0: usize, y0: usize, n: usize) -> Snap {
+    /// Snapshot the `n`x`n` luma rectangle at `(x0, y0)` (clipped to
+    /// the picture) for a later [`Self::restore`]. The buffers come
+    /// from the state's pool; hand a snapshot back with
+    /// [`Self::recycle`] once it is no longer needed.
+    ///
+    /// An intra picture's motion field is not captured: every coded
+    /// unit of it writes the same intra cell and nothing reads the
+    /// field before the picture is decided, so a rolled-back trial may
+    /// leave its cells in place.
+    fn snapshot(&mut self, ctx: &SliceCtx<'_>, x0: usize, y0: usize, n: usize) -> Snap {
+        let mut snap = self.snap_pool.pop().unwrap_or_default();
         let w = (ctx.width - x0).min(n);
         let h = (ctx.height - y0).min(n);
         let (sw, sh) = ctx.fmt.sub_wh();
@@ -824,27 +1050,33 @@ impl EncState {
         let bx0 = x0 / 4;
         let by0 = y0 / 4;
         let bx1 = (x0 + w).div_ceil(4).min(self.w_cells);
-        let by1 = (y0 + h).div_ceil(4).min(self.h_cells);
-        let mut depth = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
-        let mut skip = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
+        let by1 = (y0 + h).div_ceil(4).min(self.pic_h_cells);
+        snap.depth.clear();
+        snap.skip.clear();
         for by in by0..by1 {
-            depth.extend_from_slice(
-                &self.ct_depth[by * self.w_cells + bx0..by * self.w_cells + bx1],
-            );
-            skip.extend_from_slice(&self.skip[by * self.w_cells + bx0..by * self.w_cells + bx1]);
+            let row = (by - self.cell_origin) * self.w_cells;
+            snap.depth
+                .extend_from_slice(&self.ct_depth[row + bx0..row + bx1]);
+            snap.skip
+                .extend_from_slice(&self.skip[row + bx0..row + bx1]);
         }
-        Snap {
-            x0,
-            y0,
-            n,
-            y: rect_copy(&self.recon.y, ctx.width, x0, y0, w, h),
-            cb: rect_copy(&self.recon.cb, cw, cx0, cy0, wc, hc),
-            cr: rect_copy(&self.recon.cr, cw, cx0, cy0, wc, hc),
-            field: self.field.snapshot_rect(x0, y0, n, n),
-            modes: self.modes.snapshot_rect(x0, y0, n, n),
-            depth,
-            skip,
+        (snap.x0, snap.y0, snap.n) = (x0, y0, n);
+        let (ly0, lcy0) = (self.recon.ly(y0), self.recon.cy(cy0));
+        rect_copy_into(&mut snap.y, &self.recon.y, ctx.width, x0, ly0, w, h);
+        rect_copy_into(&mut snap.cb, &self.recon.cb, cw, cx0, lcy0, wc, hc);
+        rect_copy_into(&mut snap.cr, &self.recon.cr, cw, cx0, lcy0, wc, hc);
+        if ctx.intra_slice {
+            snap.field.clear();
+        } else {
+            self.field.snapshot_rect_into(x0, y0, n, n, &mut snap.field);
         }
+        self.modes.snapshot_rect_into(x0, y0, n, n, &mut snap.modes);
+        snap
+    }
+
+    /// Return a snapshot's buffers to the pool.
+    fn recycle(&mut self, snap: Snap) {
+        self.snap_pool.push(snap);
     }
 
     fn restore(&mut self, ctx: &SliceCtx<'_>, snap: &Snap) {
@@ -858,21 +1090,24 @@ impl EncState {
         } else {
             (0, 0)
         };
-        rect_paste(&mut self.recon.y, ctx.width, x0, y0, w, h, &snap.y);
-        rect_paste(&mut self.recon.cb, cw, cx0, cy0, wc, hc, &snap.cb);
-        rect_paste(&mut self.recon.cr, cw, cx0, cy0, wc, hc, &snap.cr);
-        self.field.restore_rect(x0, y0, n, n, &snap.field);
+        let (ly0, lcy0) = (self.recon.ly(y0), self.recon.cy(cy0));
+        rect_paste(&mut self.recon.y, ctx.width, x0, ly0, w, h, &snap.y);
+        rect_paste(&mut self.recon.cb, cw, cx0, lcy0, wc, hc, &snap.cb);
+        rect_paste(&mut self.recon.cr, cw, cx0, lcy0, wc, hc, &snap.cr);
+        if !ctx.intra_slice {
+            self.field.restore_rect(x0, y0, n, n, &snap.field);
+        }
         self.modes.restore_rect(x0, y0, n, n, &snap.modes);
         let bx0 = x0 / 4;
         let by0 = y0 / 4;
         let bx1 = (x0 + w).div_ceil(4).min(self.w_cells);
-        let by1 = (y0 + h).div_ceil(4).min(self.h_cells);
+        let by1 = (y0 + h).div_ceil(4).min(self.pic_h_cells);
         let row = bx1 - bx0;
         for (i, by) in (by0..by1).enumerate() {
-            self.ct_depth[by * self.w_cells + bx0..by * self.w_cells + bx1]
+            let base = (by - self.cell_origin) * self.w_cells;
+            self.ct_depth[base + bx0..base + bx1]
                 .copy_from_slice(&snap.depth[i * row..(i + 1) * row]);
-            self.skip[by * self.w_cells + bx0..by * self.w_cells + bx1]
-                .copy_from_slice(&snap.skip[i * row..(i + 1) * row]);
+            self.skip[base + bx0..base + bx1].copy_from_slice(&snap.skip[i * row..(i + 1) * row]);
         }
     }
 }
@@ -965,9 +1200,30 @@ impl<'a> TbTools<'a> {
     }
 }
 
+/// Forward 2-D transform of an `n`x`n` residual (DST-VII when `dst`):
+/// the `i32` kernel when every residual lies within the component's
+/// sample range (its sums then provably fit 32 bits and equal the
+/// wide-accumulator transform bit for bit), the `i64` one otherwise
+/// (a source plane carrying out-of-range samples).
+fn forward_tb(res: &[i32], n: usize, bit_depth: u8, dst: bool, out: &mut [i32]) {
+    let lim = 1i32 << bit_depth;
+    if res.iter().all(|&r| (-lim..=lim).contains(&r)) {
+        dsp::forward(res, n, bit_depth, dst, out);
+    } else {
+        let wide = if dst {
+            forward_transform_dst4(res, bit_depth)
+        } else {
+            forward_transform_bd(res, n, bit_depth)
+        };
+        out[..n * n].copy_from_slice(&wide);
+    }
+}
+
 /// Transform + quantize one TB and reconstruct through the decode-side
-/// §8.6.2 path (the intra-luma 4x4 case taking the DST-VII pair).
-/// Returns `(levels, recon_samples)`.
+/// §8.6.2 path (the intra-luma 4x4 case taking the DST-VII pair): the
+/// reconstructed samples go to `recon[..n * n]`, the levels are
+/// returned.
+#[allow(clippy::too_many_arguments)]
 fn code_tb(
     src: &[i32],
     pred: &[i32],
@@ -976,13 +1232,37 @@ fn code_tb(
     component: Component,
     pred_mode: PredMode,
     tools: TbTools<'_>,
-) -> (Vec<i32>, Vec<u16>) {
-    let res: Vec<i32> = src.iter().zip(pred.iter()).map(|(&s, &p)| s - p).collect();
-    let coef = if pred_mode == PredMode::Intra && component == Component::Luma && n == 4 {
-        forward_transform_dst4(&res, tools.bit_depth)
-    } else {
-        forward_transform_bd(&res, n, tools.bit_depth)
-    };
+    recon: &mut [u16],
+) -> Vec<i32> {
+    match n {
+        4 => code_tb_n::<16>(src, pred, n, qp, component, pred_mode, tools, recon),
+        8 => code_tb_n::<64>(src, pred, n, qp, component, pred_mode, tools, recon),
+        16 => code_tb_n::<256>(src, pred, n, qp, component, pred_mode, tools, recon),
+        _ => code_tb_n::<1024>(src, pred, n, qp, component, pred_mode, tools, recon),
+    }
+}
+
+/// [`code_tb`] with its working arrays sized for the block (`NN == n *
+/// n`).
+#[allow(clippy::too_many_arguments)]
+fn code_tb_n<const NN: usize>(
+    src: &[i32],
+    pred: &[i32],
+    n: usize,
+    qp: u32,
+    component: Component,
+    pred_mode: PredMode,
+    tools: TbTools<'_>,
+    recon: &mut [u16],
+) -> Vec<i32> {
+    let nn = NN;
+    let dst = pred_mode == PredMode::Intra && component == Component::Luma && n == 4;
+    let mut res = [0i32; NN];
+    for ((r, &s), &p) in res.iter_mut().zip(src).zip(pred) {
+        *r = s - p;
+    }
+    let mut coef = [0i32; NN];
+    forward_tb(&res, n, tools.bit_depth, dst, &mut coef);
     let levels = quantize_tb(
         &coef,
         &TbQuant {
@@ -998,31 +1278,40 @@ fn code_tb(
         },
     );
     let max = (1i32 << tools.bit_depth) - 1;
-    let recon: Vec<u16> = if levels.iter().all(|&v| v == 0) {
-        pred.iter().map(|&p| u16::clipped(p, max)).collect()
-    } else {
-        let r = residual_block(
-            &levels,
-            tools.scaling,
-            BlockParams {
-                n_tbs: n,
-                q_p: qp,
-                component,
-                pred_mode,
-                bit_depth: tools.bit_depth,
-                extended_precision: false,
-                transquant_bypass: false,
-                transform_skip: false,
-                transform_skip_rotation_enabled: false,
-            },
-        )
-        .expect("legal block params");
-        pred.iter()
-            .zip(r.iter())
-            .map(|(&p, &d)| u16::clipped(p + d, max))
-            .collect()
-    };
-    (levels, recon)
+    if levels.iter().all(|&v| v == 0) {
+        for (d, &p) in recon[..nn].iter_mut().zip(pred) {
+            *d = u16::clipped(p, max);
+        }
+        return levels;
+    }
+    let mut r = [0i32; NN];
+    match tools.scaling {
+        // Flat scaling: the stack-buffer twin of the decode path.
+        None => dsp::dequant_inverse(&levels, n, qp, tools.bit_depth, dst, &mut r),
+        Some(_) => {
+            let wide = residual_block(
+                &levels,
+                tools.scaling,
+                BlockParams {
+                    n_tbs: n,
+                    q_p: qp,
+                    component,
+                    pred_mode,
+                    bit_depth: tools.bit_depth,
+                    extended_precision: false,
+                    transquant_bypass: false,
+                    transform_skip: false,
+                    transform_skip_rotation_enabled: false,
+                },
+            )
+            .expect("legal block params");
+            r.copy_from_slice(&wide);
+        }
+    }
+    for ((d, &p), &dv) in recon[..nn].iter_mut().zip(pred).zip(&r) {
+        *d = u16::clipped(p + dv, max);
+    }
+    levels
 }
 
 /// Sum of squared differences of a stored block against an `i32` one.
@@ -1045,53 +1334,125 @@ fn clip_to_samples(v: &[i32], max: i32) -> Vec<u16> {
 // Intra CU coding
 // ---------------------------------------------------------------------
 
-/// The §8.4.4.2 prediction parameters of one component at the
-/// picture's format (`strong_intra_smoothing_enabled_flag == 0`, the
-/// §8.4.4.2.3 filtering gate open for chroma only at 4:4:4).
-fn pred_params(fmt: &SampleFmt, mode: u8, cidx: PredComponent) -> IntraPredParams {
-    IntraPredParams {
-        pred_mode_intra: mode,
-        cidx,
-        bit_depth: if cidx == PredComponent::Luma {
+/// The §8.4.4.2.2-substituted reference samples of one transform
+/// block together with their §8.4.4.2.3 `[1 2 1]`-filtered twin
+/// (`strong_intra_smoothing_enabled_flag == 0`), so a mode search
+/// substitutes and filters once and predicts every mode from the pair.
+/// Filled in place by the gather functions (one per worker, in
+/// [`TbScratch`]).
+struct IntraRefs {
+    raw: dsp::Refs,
+    /// Valid when `filtered` is set.
+    filt: dsp::Refs,
+    filtered: bool,
+}
+
+impl IntraRefs {
+    fn empty() -> Self {
+        Self {
+            raw: dsp::Refs::empty(),
+            filt: dsp::Refs::empty(),
+            filtered: false,
+        }
+    }
+
+    /// Start a gather for an `n`-TB: every sample unavailable
+    /// ([`dsp::REF_UNAVAILABLE`]).
+    fn begin(&mut self, n: usize) {
+        self.raw.n = n;
+        self.raw.left[..=2 * n].fill(dsp::REF_UNAVAILABLE);
+        self.raw.top[..=2 * n].fill(dsp::REF_UNAVAILABLE);
+    }
+
+    /// Finish a gather: §8.4.4.2.2 substitution of the unavailable
+    /// samples, then the filtered twin when `filter_gate` (the
+    /// §8.4.4.2.3 component gate: luma, or chroma at 4:4:4) holds and
+    /// the block size has filtered modes at all.
+    fn finish(&mut self, bit_depth: u8, filter_gate: bool) {
+        self.raw.substitute_marked(bit_depth);
+        self.filtered = filter_gate && self.raw.n > 4;
+        if self.filtered {
+            self.raw.filter_into(&mut self.filt);
+        }
+    }
+
+    /// `nTbS`.
+    fn n(&self) -> usize {
+        self.raw.n
+    }
+
+    /// §8.4.4.2.1 for `mode` at the picture's format into `out[..n *
+    /// n]`: the filtered references when the §8.4.4.2.3 gate holds
+    /// (luma, or chroma at 4:4:4) and `filterFlag` is set; the DC /
+    /// horizontal / vertical edge filters on luma only.
+    fn predict(&self, fmt: &SampleFmt, mode: u8, cidx: PredComponent, out: &mut [i32]) {
+        let luma = cidx.is_luma();
+        let refs = if self.filtered && dsp::filter_flag(mode, self.raw.n) {
+            &self.filt
+        } else {
+            &self.raw
+        };
+        let bit_depth = if luma {
             fmt.bit_depth_luma
         } else {
             fmt.bit_depth_chroma
-        },
-        bit_depth_luma: fmt.bit_depth_luma,
-        intra_smoothing_disabled: false,
-        strong_intra_smoothing_enabled: false,
-        chroma_array_type_3: fmt.chroma_format_idc == 3,
-        disable_boundary_filter: false,
+        };
+        dsp::predict_intra(refs, mode, luma, bit_depth, out);
     }
 }
 
-/// Gather the §8.4.4.2.1 marked luma reference array for an `n`-TB at
-/// `(x0, y0)` from the frame reconstruction, availability per §6.4.1.
+/// Read the `n`x`n` block of `plane` (row stride `pw`) at `(x0, y0)`
+/// into `out[..n * n]` as `i32` samples.
+fn load_block(plane: &[u16], pw: usize, x0: usize, y0: usize, n: usize, out: &mut [i32]) {
+    for (j, row) in out[..n * n].chunks_exact_mut(n).enumerate() {
+        let o = (y0 + j) * pw + x0;
+        for (d, &v) in row.iter_mut().zip(&plane[o..o + n]) {
+            *d = i32::from(v);
+        }
+    }
+}
+
+/// Gather the §8.4.4.2.1 luma reference samples of an `n`-TB at
+/// `(x0, y0)` from the frame reconstruction and substitute them.
+///
+/// The §6.4.1 availability is tested once per `n`-sample run: each of
+/// the five neighbour runs (corner, left, below-left, above,
+/// above-right) lies in one `n`-aligned `n`x`n` block, whose minimum
+/// blocks are contiguous in z-scan order and share one CTB (hence one
+/// slice and tile), so the block is available as a whole or not at
+/// all — up to the picture edge, which is tested per sample.
 fn gather_luma_refs(
     ctx: &SliceCtx<'_>,
-    recon_y: &[u16],
+    recon: &ReconPlanes,
     x0: usize,
     y0: usize,
     n: usize,
-) -> MarkedReferenceSamples {
-    let get = |x: i64, y: i64| -> (i32, bool) {
-        if ctx.z_avail(x0, y0, x, y) {
-            (
-                i32::from(recon_y[y as usize * ctx.width + x as usize]),
-                true,
-            )
-        } else {
-            (0, false)
+    refs: &mut IntraRefs,
+) {
+    let (w, h) = (ctx.width, ctx.height);
+    refs.begin(n);
+    let (xi, yi) = (x0 as i64, y0 as i64);
+    if ctx.z_avail(x0, y0, xi - 1, yi - 1) {
+        refs.raw.left[0] = i32::from(recon.y[recon.ly(y0 - 1) * w + x0 - 1]);
+    }
+    for u in [0, n] {
+        if ctx.z_avail(x0, y0, xi - 1, (y0 + u) as i64) {
+            for k in u..(u + n).min(h - y0) {
+                refs.raw.left[1 + k] = i32::from(recon.y[recon.ly(y0 + k) * w + x0 - 1]);
+            }
         }
-    };
-    let corner = get(x0 as i64 - 1, y0 as i64 - 1);
-    let left: Vec<(i32, bool)> = (0..2 * n)
-        .map(|k| get(x0 as i64 - 1, (y0 + k) as i64))
-        .collect();
-    let top: Vec<(i32, bool)> = (0..2 * n)
-        .map(|k| get((x0 + k) as i64, y0 as i64 - 1))
-        .collect();
-    MarkedReferenceSamples::new(n, corner, left, top).expect("legal TB geometry")
+        if ctx.z_avail(x0, y0, (x0 + u) as i64, yi - 1) {
+            let run = n.min(w - x0 - u);
+            let o = recon.ly(y0 - 1) * w + x0 + u;
+            for (m, &v) in refs.raw.top[1 + u..1 + u + run]
+                .iter_mut()
+                .zip(&recon.y[o..o + run])
+            {
+                *m = i32::from(v);
+            }
+        }
+    }
+    refs.finish(ctx.fmt.bit_depth_luma, true);
 }
 
 /// A source plane plus the chroma rectangle `(x, y, w, h)` whose
@@ -1102,115 +1463,152 @@ type SrcOverride<'a> = (&'a [u16], (usize, usize, usize, usize));
 /// `(cx0, cy0)`; availability tested at the co-located luma — the
 /// §8.4.4.2.2 `( xTbCmp, yTbCmp )` scaled by `SubWidthC` /
 /// `SubHeightC`, so a 4:2:2 lower block is judged from its own
-/// position). `override` substitutes reads inside a chroma rectangle
-/// (`x, y, w, h`) with the SOURCE plane — the rough mode elections'
-/// stand-in for not-yet-reconstructed samples of the current CU.
+/// position). The test runs once per aligned luma block of side
+/// `min( n · SubWidthC, n · SubHeightC )` — `n / SubWidthC'` samples
+/// of the top row and `n / SubHeightC'` rows of the left column, with
+/// the primes the subsampling relative to that side — for the reason
+/// given at [`gather_luma_refs`]. `override` substitutes reads inside
+/// a chroma rectangle (`x, y, w, h`) with the SOURCE plane — the rough
+/// mode elections' stand-in for not-yet-reconstructed samples of the
+/// current CU.
+#[allow(clippy::too_many_arguments)]
 fn gather_chroma_refs(
     ctx: &SliceCtx<'_>,
-    plane: &[u16],
+    recon: &ReconPlanes,
+    plane_idx: usize,
     cx0: usize,
     cy0: usize,
     n: usize,
     override_src: Option<SrcOverride<'_>>,
-) -> MarkedReferenceSamples {
+    refs: &mut IntraRefs,
+) {
+    let plane: &[u16] = if plane_idx == 1 { &recon.cb } else { &recon.cr };
     let cw = ctx.cw();
     let ch = ctx.ch();
     let (sw, sh) = ctx.fmt.sub_wh();
-    let get = |x: i64, y: i64| -> (i32, bool) {
+    // The §6.4.1 test of the luma minimum block holding chroma (x, y).
+    let avail = |x: i64, y: i64| -> bool {
+        x >= 0
+            && y >= 0
+            && x < cw as i64
+            && y < ch as i64
+            && ctx.z_avail(cx0 * sw, cy0 * sh, x * sw as i64, y * sh as i64)
+    };
+    // One sample: the override rectangle wins, then the run's
+    // availability `ok`.
+    let get = |x: i64, y: i64, ok: bool| -> i32 {
         if x < 0 || y < 0 || x >= cw as i64 || y >= ch as i64 {
-            return (0, false);
+            return dsp::REF_UNAVAILABLE;
         }
         let (xu, yu) = (x as usize, y as usize);
-        if let Some((src, (rx, ry, rw, rh))) = override_src {
-            if (rx..rx + rw).contains(&xu) && (ry..ry + rh).contains(&yu) {
-                return (i32::from(src[yu * cw + xu]), true);
-            }
+        if let Some((src, (rx, ry, rw, rh))) = override_src
+            && (rx..rx + rw).contains(&xu)
+            && (ry..ry + rh).contains(&yu)
+        {
+            return i32::from(src[yu * cw + xu]);
         }
-        if ctx.z_avail(cx0 * sw, cy0 * sh, x * sw as i64, y * sh as i64) {
-            (i32::from(plane[yu * cw + xu]), true)
+        if ok {
+            i32::from(plane[recon.cy(yu) * cw + xu])
         } else {
-            (0, false)
+            dsp::REF_UNAVAILABLE
         }
     };
-    let corner = get(cx0 as i64 - 1, cy0 as i64 - 1);
-    let left: Vec<(i32, bool)> = (0..2 * n)
-        .map(|k| get(cx0 as i64 - 1, (cy0 + k) as i64))
-        .collect();
-    let top: Vec<(i32, bool)> = (0..2 * n)
-        .map(|k| get((cx0 + k) as i64, cy0 as i64 - 1))
-        .collect();
-    MarkedReferenceSamples::new(n, corner, left, top).expect("legal TB geometry")
+    let (xi, yi) = (cx0 as i64, cy0 as i64);
+    refs.begin(n);
+    refs.raw.left[0] = get(xi - 1, yi - 1, avail(xi - 1, yi - 1));
+    // The aligned luma block side the runs are tested at, in chroma
+    // rows / columns.
+    let side = (n * sw).min(n * sh);
+    let (unit_v, unit_h) = (side / sh, side / sw);
+    for u in (0..2 * n).step_by(unit_v) {
+        let ok = avail(xi - 1, (cy0 + u) as i64);
+        for k in u..u + unit_v {
+            refs.raw.left[1 + k] = get(xi - 1, (cy0 + k) as i64, ok);
+        }
+    }
+    for u in (0..2 * n).step_by(unit_h) {
+        let ok = avail((cx0 + u) as i64, yi - 1);
+        for k in u..u + unit_h {
+            refs.raw.top[1 + k] = get((cx0 + k) as i64, yi - 1, ok);
+        }
+    }
+    refs.finish(ctx.fmt.bit_depth_chroma, ctx.fmt.chroma_format_idc == 3);
 }
 
-/// SAD-search all 35 §8.4.2 modes for a luma TB read from the frame
-/// reconstruction; `override_read` (inside-CU source samples for the
-/// 64x64 multi-TU search) substitutes reference reads when set.
-fn search_best_mode(
-    fmt: &SampleFmt,
-    marked: &MarkedReferenceSamples,
-    src: &[i32],
-) -> (u8, Vec<i32>) {
-    let mut best = (0u8, Vec::new());
+/// Sum of absolute differences of two equally long sample blocks.
+fn sad(a: &[i32], b: &[i32]) -> u64 {
+    a.iter()
+        .zip(b)
+        .map(|(&s, &p)| u64::from(s.abs_diff(p)))
+        .sum()
+}
+
+/// SAD-search all 35 §8.4.2 modes for a luma TB against `src` (the
+/// TB's source samples, row-major); `pred` is a prediction buffer of
+/// at least the block's size.
+fn search_best_mode(fmt: &SampleFmt, refs: &IntraRefs, src: &[i32], pred: &mut [i32]) -> u8 {
+    let nn = refs.n() * refs.n();
+    let mut best = 0u8;
     let mut best_cost = u64::MAX;
     for mode in 0..=34u8 {
-        let pred =
-            intra_predict_with_substitution(marked, &pred_params(fmt, mode, PredComponent::Luma))
-                .expect("legal prediction params");
-        let cost: u64 = src
-            .iter()
-            .zip(pred.iter())
-            .map(|(&s, &p)| u64::from(s.abs_diff(p)))
-            .sum();
+        refs.predict(fmt, mode, PredComponent::Luma, &mut pred[..nn]);
+        let cost = sad(&src[..nn], &pred[..nn]);
         if cost < best_cost {
             best_cost = cost;
-            best = (mode, pred);
+            best = mode;
         }
     }
     best
 }
 
-/// In-place 1-D Walsh–Hadamard butterfly over `v` (a power-of-two
-/// length): the sequency-agnostic sum-of-absolute-transformed-
-/// differences kernel.
-fn hadamard_1d(v: &mut [i64]) {
-    let mut h = 1;
-    while h < v.len() {
-        let mut i = 0;
-        while i < v.len() {
-            for j in i..i + h {
-                let (a, b) = (v[j], v[j + h]);
-                v[j] = a + b;
-                v[j + h] = a - b;
-            }
-            i += 2 * h;
-        }
-        h *= 2;
+/// Sum of the absolute 2-D Hadamard coefficients of the 4x4 block of
+/// `src − pred` at `(bx, by)` inside `n x n` buffers.
+fn hadamard4_abs(src: &[i32], pred: &[i32], n: usize, bx: usize, by: usize) -> u64 {
+    let mut m = [0i32; 16];
+    for j in 0..4 {
+        let o = (by + j) * n + bx;
+        let (s, p) = (&src[o..o + 4], &pred[o..o + 4]);
+        let r = [s[0] - p[0], s[1] - p[1], s[2] - p[2], s[3] - p[3]];
+        let (a0, a1) = (r[0] + r[2], r[0] - r[2]);
+        let (b0, b1) = (r[1] + r[3], r[1] - r[3]);
+        m[j * 4] = a0 + b0;
+        m[j * 4 + 1] = a0 - b0;
+        m[j * 4 + 2] = a1 + b1;
+        m[j * 4 + 3] = a1 - b1;
     }
+    let mut acc = 0u32;
+    for i in 0..4 {
+        let (a0, a1) = (m[i] + m[8 + i], m[i] - m[8 + i]);
+        let (b0, b1) = (m[4 + i] + m[12 + i], m[4 + i] - m[12 + i]);
+        acc += (a0 + b0).unsigned_abs()
+            + (a0 - b0).unsigned_abs()
+            + (a1 + b1).unsigned_abs()
+            + (a1 - b1).unsigned_abs();
+    }
+    u64::from(acc)
 }
 
-/// SATD of one `m x m` block (`m` 4 or 8) of `src − pred` read at
-/// `(bx, by)` inside `n x n` buffers: the 2-D Hadamard of the
-/// difference, summed in magnitude.
-fn satd_block(src: &[i32], pred: &[i32], n: usize, bx: usize, by: usize, m: usize) -> u64 {
-    let mut d = [0i64; 64];
-    for y in 0..m {
-        for x in 0..m {
-            d[y * m + x] = i64::from(src[(by + y) * n + bx + x] - pred[(by + y) * n + bx + x]);
+/// Sum of the absolute 2-D Hadamard coefficients of the 8x8 block of
+/// `src − pred` at `(bx, by)` inside `n x n` buffers (the transform is
+/// applied lane-wise to whole rows, then to the transposed block; the
+/// sum of magnitudes does not depend on the coefficient order).
+fn hadamard8_abs(src: &[i32], pred: &[i32], n: usize, bx: usize, by: usize) -> u64 {
+    let mut t = [[0i32; 8]; 8];
+    for (j, row) in t.iter_mut().enumerate() {
+        let o = (by + j) * n + bx;
+        for ((d, &s), &p) in row.iter_mut().zip(&src[o..o + 8]).zip(&pred[o..o + 8]) {
+            *d = s - p;
         }
     }
-    for y in 0..m {
-        hadamard_1d(&mut d[y * m..(y + 1) * m]);
-    }
-    let mut col = [0i64; 8];
-    let mut sum = 0u64;
-    for x in 0..m {
-        for y in 0..m {
-            col[y] = d[y * m + x];
+    dsp::butterfly8_rows(&mut t);
+    let mut u = [[0i32; 8]; 8];
+    for (j, row) in t.iter().enumerate() {
+        for (l, &v) in row.iter().enumerate() {
+            u[l][j] = v;
         }
-        hadamard_1d(&mut col[..m]);
-        sum += col[..m].iter().map(|c| c.unsigned_abs()).sum::<u64>();
     }
-    sum
+    dsp::butterfly8_rows(&mut u);
+    u64::from(u.iter().flatten().map(|v| v.unsigned_abs()).sum::<u32>())
 }
 
 /// Sum of absolute Hadamard-transformed differences of an `n x n`
@@ -1219,17 +1617,13 @@ fn satd_block(src: &[i32], pred: &[i32], n: usize, bx: usize, by: usize, m: usiz
 /// both).
 fn satd(src: &[i32], pred: &[i32], n: usize) -> u64 {
     if n == 4 {
-        return (satd_block(src, pred, 4, 0, 0, 4) + 1) >> 1;
+        return (hadamard4_abs(src, pred, 4, 0, 0) + 1) >> 1;
     }
     let mut sum = 0u64;
-    let mut by = 0;
-    while by < n {
-        let mut bx = 0;
-        while bx < n {
-            sum += satd_block(src, pred, n, bx, by, 8);
-            bx += 8;
+    for by in (0..n).step_by(8) {
+        for bx in (0..n).step_by(8) {
+            sum += hadamard8_abs(src, pred, n, bx, by);
         }
-        by += 8;
     }
     (sum + 2) >> 2
 }
@@ -1259,37 +1653,70 @@ fn mpm_list(ctx: &SliceCtx<'_>, st: &EncState, x: usize, y: usize) -> [u8; 3] {
     intra_luma_cand_mode_list(a, b)
 }
 
+/// A short list of intra modes in election order (at most the three
+/// kept survivors plus the first most-probable mode).
+#[derive(Clone, Copy)]
+struct ModeList {
+    modes: [u8; 4],
+    len: usize,
+}
+
+impl ModeList {
+    fn one(mode: u8) -> Self {
+        Self {
+            modes: [mode, 0, 0, 0],
+            len: 1,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.modes[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
 /// Rough mode decision: every §8.4.2 mode scored by SATD of its
 /// prediction against the source plus `λ_me` times its signalling
-/// bins; the best `keep` modes in ascending cost (the most-probable
-/// mode appended when it did not make the cut — it is the cheapest
-/// to signal and a frequent RD winner).
+/// bins; the best `keep` (at most 3) modes in ascending cost (the
+/// most-probable mode appended when it did not make the cut — it is
+/// the cheapest to signal and a frequent RD winner). `pred` is a
+/// prediction buffer of at least the block's size.
+#[allow(clippy::too_many_arguments)]
 fn rough_intra_modes(
     fmt: &SampleFmt,
-    marked: &MarkedReferenceSamples,
+    refs: &IntraRefs,
     src: &[i32],
-    n: usize,
     mpm: &[u8; 3],
     lambda_me: u64,
     keep: usize,
-) -> Vec<u8> {
-    let mut scored: Vec<(u64, u8)> = (0..=34u8)
-        .map(|mode| {
-            let pred = intra_predict_with_substitution(
-                marked,
-                &pred_params(fmt, mode, PredComponent::Luma),
-            )
-            .expect("legal prediction params");
-            (
-                satd(src, &pred, n) + lambda_me * luma_mode_bins(mode, mpm),
-                mode,
-            )
-        })
-        .collect();
-    scored.sort_by_key(|&(c, m)| (c, m));
-    let mut out: Vec<u8> = scored.iter().take(keep).map(|&(_, m)| m).collect();
-    if !out.contains(&mpm[0]) {
-        out.push(mpm[0]);
+    pred: &mut [i32],
+) -> ModeList {
+    let n = refs.n();
+    let nn = n * n;
+    let mut scored = [(0u64, 0u8); 35];
+    for (mode, slot) in (0..=34u8).zip(scored.iter_mut()) {
+        refs.predict(fmt, mode, PredComponent::Luma, &mut pred[..nn]);
+        *slot = (
+            satd(&src[..nn], &pred[..nn], n) + lambda_me * luma_mode_bins(mode, mpm),
+            mode,
+        );
+    }
+    // The keys are distinct (the mode breaks cost ties).
+    scored.sort_unstable();
+    let mut out = ModeList {
+        modes: [0; 4],
+        len: 0,
+    };
+    for &(_, m) in scored.iter().take(keep.min(3)) {
+        out.modes[out.len] = m;
+        out.len += 1;
+    }
+    if !out.as_slice().contains(&mpm[0]) {
+        out.modes[out.len] = mpm[0];
+        out.len += 1;
     }
     out
 }
@@ -1306,7 +1733,7 @@ fn rough_intra_modes(
 /// IntraPredModeC)`; `(4, luma_mode)` for a monochrome picture.
 fn elect_chroma_mode(
     ctx: &SliceCtx<'_>,
-    st: &EncState,
+    st: &mut EncState,
     x0: usize,
     y0: usize,
     n: usize,
@@ -1329,54 +1756,51 @@ fn elect_chroma_mode(
     let blocks = fmt.chroma_blocks();
     let cw = ctx.cw();
     let rect = (cx0, cy0, side, side * blocks);
-    let mut best = (4u8, luma_mode, u64::MAX);
-    let mut cache: Vec<(u8, u64)> = Vec::with_capacity(5);
-    for idx in [4u8, 0, 1, 2, 3] {
-        let mode_c = crate::binarization::derive_intra_pred_mode_c(
-            idx,
-            luma_mode,
-            fmt.chroma_format_idc == 2,
-        );
-        // Distinct indices can map to one mode (idx 4 vs an explicit
-        // one): the SATD is a function of the mode alone.
-        let satd_c = match cache.iter().find(|(m, _)| *m == mode_c) {
-            Some(&(_, d)) => d,
-            None => {
-                let mut d = 0u64;
-                for (plane_idx, pc) in [(1usize, PredComponent::Cb), (2, PredComponent::Cr)] {
-                    let recon_plane = if plane_idx == 1 {
-                        &st.recon.cb
-                    } else {
-                        &st.recon.cr
-                    };
-                    for v in 0..blocks * per_row {
-                        for u in 0..per_row {
-                            let (cx, cy) = (cx0 + u * nc, cy0 + v * nc);
-                            let marked = gather_chroma_refs(
-                                ctx,
-                                recon_plane,
-                                cx,
-                                cy,
-                                nc,
-                                Some((ctx.src[plane_idx], rect)),
-                            );
-                            let pred = intra_predict_with_substitution(
-                                &marked,
-                                &pred_params(fmt, mode_c, pc),
-                            )
-                            .expect("legal prediction params");
-                            let src = extract(ctx.src[plane_idx], cw, cx, cy, nc);
-                            d += satd(&src, &pred, nc);
-                        }
+    // The five indices' modes; distinct indices can map to one mode
+    // (idx 4 vs an explicit one) and the SATD is a function of the
+    // mode alone, so `first[i]` names the first index with index i's
+    // mode and only those are measured.
+    const ORDER: [u8; 5] = [4, 0, 1, 2, 3];
+    let modes_c = ORDER.map(|idx| {
+        crate::binarization::derive_intra_pred_mode_c(idx, luma_mode, fmt.chroma_format_idc == 2)
+    });
+    let first: [usize; 5] =
+        std::array::from_fn(|i| modes_c.iter().position(|&m| m == modes_c[i]).unwrap_or(i));
+    let mut satd_c = [0u64; 5];
+    let TbScratch {
+        src, pred, refs, ..
+    } = &mut *st.scratch;
+    // Each block's references are gathered and substituted once, then
+    // every distinct mode is predicted from them.
+    for (plane_idx, pc) in [(1usize, PredComponent::Cb), (2, PredComponent::Cr)] {
+        for v in 0..blocks * per_row {
+            for u in 0..per_row {
+                let (cx, cy) = (cx0 + u * nc, cy0 + v * nc);
+                gather_chroma_refs(
+                    ctx,
+                    &st.recon,
+                    plane_idx,
+                    cx,
+                    cy,
+                    nc,
+                    Some((ctx.src[plane_idx], rect)),
+                    refs,
+                );
+                load_block(ctx.src[plane_idx], cw, cx, cy, nc, src);
+                for i in 0..5 {
+                    if first[i] == i {
+                        refs.predict(fmt, modes_c[i], pc, &mut pred[..nc * nc]);
+                        satd_c[i] += satd(&src[..nc * nc], &pred[..nc * nc], nc);
                     }
                 }
-                cache.push((mode_c, d));
-                d
             }
-        };
-        let cost = satd_c + lambda_me * if idx == 4 { 1 } else { 3 };
+        }
+    }
+    let mut best = (4u8, luma_mode, u64::MAX);
+    for (i, &idx) in ORDER.iter().enumerate() {
+        let cost = satd_c[first[i]] + lambda_me * if idx == 4 { 1 } else { 3 };
         if cost < best.2 {
-            best = (idx, mode_c, cost);
+            best = (idx, modes_c[i], cost);
         }
     }
     (best.0, best.1)
@@ -1391,58 +1815,57 @@ fn elect_chroma_mode(
 /// mode's signalling bins against `mpm`, as for the smaller CUs.
 fn search_mode_64(
     ctx: &SliceCtx<'_>,
-    st: &EncState,
+    st: &mut EncState,
     x0: usize,
     y0: usize,
     rough: Option<(&[u8; 3], u64)>,
 ) -> u8 {
     let mut best = (0u8, u64::MAX);
+    let TbScratch {
+        src, pred, refs, ..
+    } = &mut *st.scratch;
+    let recon = &st.recon;
     let read = |x: i64, y: i64| -> i32 {
         let (xu, yu) = (x as usize, y as usize);
         if xu >= x0 && xu < x0 + 64 && yu >= y0 && yu < y0 + 64 {
             i32::from(ctx.src[0][yu * ctx.width + xu])
         } else {
-            i32::from(st.recon.y[yu * ctx.width + xu])
+            i32::from(recon.y[recon.ly(yu) * ctx.width + xu])
         }
     };
-    for mode in 0..=34u8 {
-        let mut cost = 0u64;
-        for &(zx, zy) in &Z_OFFSETS {
-            let (tx, ty) = (x0 + zx * 32, y0 + zy * 32);
-            let get = |x: i64, y: i64| -> (i32, bool) {
-                if ctx.z_avail(x0, y0, x, y)
-                    || (x >= x0 as i64 && x < (x0 + 64) as i64 && y >= y0 as i64 && y < ty as i64)
-                    || (y >= ty as i64 && y < (ty + 32) as i64 && x >= x0 as i64 && x < tx as i64)
-                {
-                    (read(x, y), true)
-                } else {
-                    (0, false)
-                }
-            };
-            let corner = get(tx as i64 - 1, ty as i64 - 1);
-            let left: Vec<(i32, bool)> = (0..64)
-                .map(|k| get(tx as i64 - 1, (ty + k) as i64))
-                .collect();
-            let top: Vec<(i32, bool)> = (0..64)
-                .map(|k| get((tx + k) as i64, ty as i64 - 1))
-                .collect();
-            let marked =
-                MarkedReferenceSamples::new(32, corner, left, top).expect("legal TB geometry");
-            let pred = intra_predict_with_substitution(
-                &marked,
-                &pred_params(&ctx.fmt, mode, PredComponent::Luma),
-            )
-            .expect("legal prediction params");
-            let src = extract(ctx.src[0], ctx.width, tx, ty, 32);
-            cost += match rough {
-                Some(_) => satd(&src, &pred, 32),
-                None => src
-                    .iter()
-                    .zip(pred.iter())
-                    .map(|(&s, &p)| u64::from(s.abs_diff(p)))
-                    .sum::<u64>(),
+    // The four TUs' references do not depend on the mode: gather and
+    // substitute them once, then score every mode from them.
+    let mut costs = [0u64; 35];
+    for &(zx, zy) in &Z_OFFSETS {
+        let (tx, ty) = (x0 + zx * 32, y0 + zy * 32);
+        let get = |x: i64, y: i64| -> i32 {
+            if ctx.z_avail(x0, y0, x, y)
+                || (x >= x0 as i64 && x < (x0 + 64) as i64 && y >= y0 as i64 && y < ty as i64)
+                || (y >= ty as i64 && y < (ty + 32) as i64 && x >= x0 as i64 && x < tx as i64)
+            {
+                read(x, y)
+            } else {
+                dsp::REF_UNAVAILABLE
+            }
+        };
+        refs.begin(32);
+        refs.raw.left[0] = get(tx as i64 - 1, ty as i64 - 1);
+        for k in 0..64 {
+            refs.raw.left[1 + k] = get(tx as i64 - 1, (ty + k) as i64);
+            refs.raw.top[1 + k] = get((tx + k) as i64, ty as i64 - 1);
+        }
+        refs.finish(ctx.fmt.bit_depth_luma, true);
+        load_block(ctx.src[0], ctx.width, tx, ty, 32, src);
+        for (mode, cost) in (0..=34u8).zip(costs.iter_mut()) {
+            refs.predict(&ctx.fmt, mode, PredComponent::Luma, pred);
+            *cost += match rough {
+                Some(_) => satd(src, pred, 32),
+                None => sad(src, pred),
             };
         }
+    }
+    for (mode, &tu_cost) in (0..=34u8).zip(costs.iter()) {
+        let mut cost = tu_cost;
         if let Some((mpm, lambda_me)) = rough {
             cost += lambda_me * luma_mode_bins(mode, mpm);
         }
@@ -1467,11 +1890,16 @@ fn code_intra_luma_tb(
     qp_y: u32,
     lambda: u64,
 ) -> (Vec<i32>, u64) {
-    let marked = gather_luma_refs(ctx, &st.recon.y, x, y, n);
-    let pred =
-        intra_predict_with_substitution(&marked, &pred_params(&ctx.fmt, mode, PredComponent::Luma))
-            .expect("legal prediction params");
-    let src = extract(ctx.src[0], ctx.width, x, y, n);
+    let nn = n * n;
+    let TbScratch {
+        src,
+        pred,
+        recon,
+        refs,
+    } = &mut *st.scratch;
+    gather_luma_refs(ctx, &st.recon, x, y, n, refs);
+    refs.predict(&ctx.fmt, mode, PredComponent::Luma, &mut pred[..nn]);
+    load_block(ctx.src[0], ctx.width, x, y, n, src);
     let tools = TbTools::new(
         ctx,
         st.rdoq_model.as_ref(),
@@ -1481,17 +1909,19 @@ fn code_intra_luma_tb(
         0,
         mode,
     );
-    let (levels, recon) = code_tb(
-        &src,
-        &pred,
+    let levels = code_tb(
+        &src[..nn],
+        &pred[..nn],
         n,
         qp_y,
         Component::Luma,
         PredMode::Intra,
         tools,
+        recon,
     );
-    let dist = ssd(&recon, &src);
-    store(&mut st.recon.y, ctx.width, x, y, n, &recon);
+    let dist = ssd(&recon[..nn], &src[..nn]);
+    let ly = st.recon.ly(y);
+    store(&mut st.recon.y, ctx.width, x, ly, n, &recon[..nn]);
     (levels, dist)
 }
 
@@ -1523,6 +1953,7 @@ fn code_intra_chroma_tbs(
     let (cx, cy) = (x / sw, y / sh);
     let log2_c = fmt.log2_chroma_tb(log2);
     let n = 1usize << log2_c;
+    let nn = n * n;
     let blocks = fmt.chroma_blocks();
     let cw = ctx.cw();
     let model = st.rdoq_model.clone();
@@ -1531,14 +1962,15 @@ fn code_intra_chroma_tbs(
         let mut dist = 0u64;
         for v in 0..blocks {
             let cy_v = cy + v * n;
-            let recon_plane = match plane_idx {
-                1 => &st.recon.cb,
-                _ => &st.recon.cr,
-            };
-            let marked = gather_chroma_refs(ctx, recon_plane, cx, cy_v, n, None);
-            let pred = intra_predict_with_substitution(&marked, &pred_params(&fmt, mode_c, pc))
-                .expect("legal prediction params");
-            let src = extract(ctx.src[plane_idx], cw, cx, cy_v, n);
+            let TbScratch {
+                src,
+                pred,
+                recon,
+                refs,
+            } = &mut *st.scratch;
+            gather_chroma_refs(ctx, &st.recon, plane_idx, cx, cy_v, n, None, refs);
+            refs.predict(&fmt, mode_c, pc, &mut pred[..nn]);
+            load_block(ctx.src[plane_idx], cw, cx, cy_v, n, src);
             let tools = TbTools::new(
                 ctx,
                 model.as_ref(),
@@ -1548,13 +1980,23 @@ fn code_intra_chroma_tbs(
                 plane_idx as u8,
                 mode_c,
             );
-            let (levels, recon) = code_tb(&src, &pred, n, qp_c, comp, PredMode::Intra, tools);
-            dist += ssd(&recon, &src);
+            let levels = code_tb(
+                &src[..nn],
+                &pred[..nn],
+                n,
+                qp_c,
+                comp,
+                PredMode::Intra,
+                tools,
+                recon,
+            );
+            dist += ssd(&recon[..nn], &src[..nn]);
+            let lcy = st.recon.cy(cy_v);
             let recon_plane = match plane_idx {
                 1 => &mut st.recon.cb,
                 _ => &mut st.recon.cr,
             };
-            store(recon_plane, cw, cx, cy_v, n, &recon);
+            store(recon_plane, cw, cx, lcy, n, &recon[..nn]);
             all_levels.extend(levels);
         }
         (all_levels, dist)
@@ -1676,14 +2118,17 @@ fn intra_rqt(
     let leaf_cost = leaf_dist + lambda * (leaf_rate + u64::from(flag_coded));
     let after_leaf = st.snapshot(ctx, x, y, n);
     st.restore(ctx, &before);
+    st.recycle(before);
     let (split_node, split_dist, split_rate) = split_eval(ctx, st);
     let split_cost = split_dist + lambda * (split_rate + u64::from(flag_coded));
-    if leaf_cost <= split_cost {
+    let out = if leaf_cost <= split_cost {
         st.restore(ctx, &after_leaf);
         (leaf_node, leaf_dist, leaf_rate + u64::from(flag_coded))
     } else {
         (split_node, split_dist, split_rate + u64::from(flag_coded))
-    }
+    };
+    st.recycle(after_leaf);
+    out
 }
 
 /// Code the best intra CU at `(x0, y0)` size `1 << log2` INTO the
@@ -1782,7 +2227,17 @@ fn code_nxn_chroma(
         let (idx, mode_c) = if elect {
             elect_chroma_mode(ctx, st, x0, y0, 8, pb_modes[0], lambda_me)
         } else {
-            (4, pb_modes[0])
+            // The derived mode (intra_chroma_pred_mode 4) is PB 0's
+            // luma mode through the Table 8-3 remap at 4:2:2 — what
+            // the emitter signals and the decoder derives.
+            (
+                4,
+                crate::binarization::derive_intra_pred_mode_c(
+                    4,
+                    pb_modes[0],
+                    fmt.chroma_format_idc == 2,
+                ),
+            )
         };
         let (cb, cr, d_c) = code_intra_chroma_tbs(ctx, st, x0, y0, 3, mode_c, qp_c, lambda);
         dist += d_c;
@@ -1831,9 +2286,12 @@ fn code_intra_cu_legacy(
     let mode = if log2 == 6 {
         search_mode_64(ctx, st, x0, y0, None)
     } else {
-        let marked = gather_luma_refs(ctx, &st.recon.y, x0, y0, n);
-        let src = extract(ctx.src[0], ctx.width, x0, y0, n);
-        search_best_mode(&ctx.fmt, &marked, &src).0
+        let TbScratch {
+            src, pred, refs, ..
+        } = &mut *st.scratch;
+        gather_luma_refs(ctx, &st.recon, x0, y0, n, refs);
+        load_block(ctx.src[0], ctx.width, x0, y0, n, src);
+        search_best_mode(&ctx.fmt, refs, src, pred)
     };
     // The derived chroma mode (intra_chroma_pred_mode 4) — Table 8-3
     // remapped at 4:2:2.
@@ -1883,9 +2341,11 @@ fn code_intra_cu_legacy(
         let mut rate = 0u64;
         for (k, &(zx, zy)) in Z_OFFSETS.iter().enumerate() {
             let (px, py) = (x0 + zx * 4, y0 + zy * 4);
-            let marked = gather_luma_refs(ctx, &st.recon.y, px, py, 4);
-            let src = extract(ctx.src[0], ctx.width, px, py, 4);
-            let (m, _) = search_best_mode(&ctx.fmt, &marked, &src);
+            gather_luma_refs(ctx, &st.recon, px, py, 4, &mut st.scratch.refs);
+            let mut src = [0i32; 16];
+            let mut pred = [0i32; 16];
+            load_block(ctx.src[0], ctx.width, px, py, 4, &mut src);
+            let m = search_best_mode(&ctx.fmt, &st.scratch.refs, &src, &mut pred);
             let (lv, d) = code_intra_luma_tb(ctx, st, px, py, 4, m, qp_y, lambda);
             // §8.4.2: later PBs' candidate lists see this PB's mode.
             st.modes.record_intra_pb(px, py, 4, m, false);
@@ -1899,7 +2359,7 @@ fn code_intra_cu_legacy(
         dist += d_c;
         rate += r_c;
         let cost_nxn = dist + lambda * (rate + base_bins + 4 * 7);
-        if cost_nxn < cost_2n {
+        let cu = if cost_nxn < cost_2n {
             CuCoded {
                 x0,
                 y0,
@@ -1916,10 +2376,13 @@ fn code_intra_cu_legacy(
         } else {
             st.restore(ctx, &after_2n);
             cu_2n
-        }
+        };
+        st.recycle(after_2n);
+        cu
     } else {
         cu_2n
     };
+    st.recycle(before);
 
     // Commit the non-recon state.
     st.field.fill_rect(
@@ -1937,6 +2400,10 @@ fn code_intra_cu_legacy(
     st.fill_cells(x0, y0, n, depth as i8, 0);
     cu
 }
+
+/// A coded 4x4 prediction-block candidate: `(mode, levels, dist, cost,
+/// state after coding it — kept only when another candidate follows)`.
+type PbChoice = (u8, Vec<i32>, u64, u64, Option<Snap>);
 
 /// The `intra_rd >= 1` intra CU coder: SATD + λ·bins rough decision,
 /// chroma-mode election, full RD over the short list at level 2.
@@ -1972,24 +2439,30 @@ fn code_intra_cu_rd(
     // short list; each survivor is then coded for real through the
     // RD-elected RQT (with its own chroma mode election) and the
     // cheapest SSD + λ·bins candidate is kept.
-    let cands: Vec<u8> = if log2 == 6 {
-        vec![search_mode_64(ctx, st, x0, y0, Some((&mpm, lambda_me)))]
+    let cands: ModeList = if log2 == 6 {
+        ModeList::one(search_mode_64(ctx, st, x0, y0, Some((&mpm, lambda_me))))
     } else {
-        let marked = gather_luma_refs(ctx, &st.recon.y, x0, y0, n);
-        let src = extract(ctx.src[0], ctx.width, x0, y0, n);
+        let TbScratch {
+            src, pred, refs, ..
+        } = &mut *st.scratch;
+        gather_luma_refs(ctx, &st.recon, x0, y0, n, refs);
+        load_block(ctx.src[0], ctx.width, x0, y0, n, src);
         let keep = match (ctx.cfg.intra_rd, log2) {
             (1, _) => 1,
             (_, 3) => 3,
             _ => 2,
         };
-        let mut c = rough_intra_modes(&ctx.fmt, &marked, &src, n, &mpm, lambda_me, keep);
+        let mut c = rough_intra_modes(&ctx.fmt, refs, src, &mpm, lambda_me, keep, pred);
         if ctx.cfg.intra_rd == 1 {
             c.truncate(1);
         }
         c
     };
+    let cands = cands.as_slice();
     let max_depth_2n = ctx.cfg.th_depth_intra; // IntraSplitFlag == 0
-    let mut best_2n: Option<(u8, u8, TuNode, u64, Snap)> = None;
+    // The winner's coded state is only needed back when a later
+    // candidate overwrote it.
+    let mut best_2n: Option<(u8, u8, TuNode, u64, Option<Snap>)> = None;
     for (k, &mode) in cands.iter().enumerate() {
         if k > 0 {
             st.restore(ctx, &before);
@@ -2016,13 +2489,17 @@ fn code_intra_cu_rd(
             0
         };
         let cost = dist + lambda * (rate + base_bins + luma_mode_bins(mode, &mpm) + c_bins);
-        if best_2n.as_ref().map_or(true, |b| cost < b.3) {
-            best_2n = Some((mode, chroma_idx, tree, cost, st.snapshot(ctx, x0, y0, n)));
+        if best_2n.as_ref().is_none_or(|b| cost < b.3) {
+            let snap = (cands.len() > 1).then(|| st.snapshot(ctx, x0, y0, n));
+            if let Some((.., Some(old))) = best_2n.replace((mode, chroma_idx, tree, cost, snap)) {
+                st.recycle(old);
+            }
         }
     }
     let (mode, chroma_2n, tree_2n, cost_2n, after_2n_coded) = best_2n.expect("a candidate");
-    if cands.len() > 1 {
-        st.restore(ctx, &after_2n_coded);
+    if let Some(snap) = after_2n_coded {
+        st.restore(ctx, &snap);
+        st.recycle(snap);
     }
     let cu_2n = CuCoded {
         x0,
@@ -2051,16 +2528,27 @@ fn code_intra_cu_rd(
         let mut mode_bins = 0u64;
         for (k, &(zx, zy)) in Z_OFFSETS.iter().enumerate() {
             let (px, py) = (x0 + zx * 4, y0 + zy * 4);
-            let marked = gather_luma_refs(ctx, &st.recon.y, px, py, 4);
-            let src = extract(ctx.src[0], ctx.width, px, py, 4);
+            gather_luma_refs(ctx, &st.recon, px, py, 4, &mut st.scratch.refs);
+            let mut src = [0i32; 16];
+            let mut pred = [0i32; 16];
+            load_block(ctx.src[0], ctx.width, px, py, 4, &mut src);
             let pb_mpm = mpm_list(ctx, st, px, py);
-            let mut pb_cands = rough_intra_modes(&ctx.fmt, &marked, &src, 4, &pb_mpm, lambda_me, 3);
+            let mut pb_cands = rough_intra_modes(
+                &ctx.fmt,
+                &st.scratch.refs,
+                &src,
+                &pb_mpm,
+                lambda_me,
+                3,
+                &mut pred,
+            );
             if ctx.cfg.intra_rd == 1 {
                 pb_cands.truncate(1);
             }
+            let pb_cands = pb_cands.as_slice();
             // Full RD over the survivors on this 4x4 TB.
             let pb_before = st.snapshot(ctx, px, py, 4);
-            let mut best: Option<(u8, Vec<i32>, u64, u64, Snap)> = None;
+            let mut best: Option<PbChoice> = None;
             for (i, &m) in pb_cands.iter().enumerate() {
                 if i > 0 {
                     st.restore(ctx, &pb_before);
@@ -2068,13 +2556,18 @@ fn code_intra_cu_rd(
                 let (lv, d) = code_intra_luma_tb(ctx, st, px, py, 4, m, qp_y, lambda);
                 let bins = rate_proxy(&lv) + 1 + luma_mode_bins(m, &pb_mpm);
                 let cost = d + lambda * bins;
-                if best.as_ref().map_or(true, |b| cost < b.3) {
-                    best = Some((m, lv, d, cost, st.snapshot(ctx, px, py, 4)));
+                if best.as_ref().is_none_or(|b| cost < b.3) {
+                    let snap = (pb_cands.len() > 1).then(|| st.snapshot(ctx, px, py, 4));
+                    if let Some((.., Some(old))) = best.replace((m, lv, d, cost, snap)) {
+                        st.recycle(old);
+                    }
                 }
             }
+            st.recycle(pb_before);
             let (m, lv, d, _, after) = best.expect("a candidate");
-            if pb_cands.len() > 1 {
-                st.restore(ctx, &after);
+            if let Some(snap) = after {
+                st.restore(ctx, &snap);
+                st.recycle(snap);
             }
             // §8.4.2: later PBs' candidate lists see this PB's mode.
             st.modes.record_intra_pb(px, py, 4, m, false);
@@ -2090,7 +2583,7 @@ fn code_intra_cu_rd(
         dist += d_c;
         rate += r_c;
         let cost_nxn = dist + lambda * (rate + base_bins + mode_bins + c_bins);
-        if cost_nxn < cost_2n {
+        let cu = if cost_nxn < cost_2n {
             CuCoded {
                 x0,
                 y0,
@@ -2107,10 +2600,13 @@ fn code_intra_cu_rd(
         } else {
             st.restore(ctx, &after_2n);
             cu_2n
-        }
+        };
+        st.recycle(after_2n);
+        cu
     } else {
         cu_2n
     };
+    st.recycle(before);
 
     // Commit the non-recon state.
     st.field.fill_rect(
@@ -2133,11 +2629,89 @@ fn code_intra_cu_rd(
 // Inter CU coding
 // ---------------------------------------------------------------------
 
-/// The recursive inter residual quadtree over a fixed CU-wide
-/// prediction. Pure: codes nothing into the state. `x`/`y` are
-/// CU-relative; `pred`/`src` are CU-local buffers (luma `n_cb`x`n_cb`,
-/// chroma half). Returns `(node, recon_local, dist, rate_bins)` where
-/// `recon_local` holds the node's luma + chroma reconstructions.
+/// The chroma transform blocks of one luma transform block of size
+/// `1 << log2` at CU-local `(x, y)`: `blocks` square `n_c`-sample
+/// blocks stacked vertically (two at 4:2:2), the first at chroma
+/// `(cx, cy)` in the CU-local chroma buffers of width `cw_cu`.
+struct ChromaTbs {
+    n_c: usize,
+    blocks: usize,
+    cx: usize,
+    cy: usize,
+    cw_cu: usize,
+}
+
+impl ChromaTbs {
+    fn of(fmt: &SampleFmt, n_cb: usize, x: usize, y: usize, log2: u32) -> Self {
+        let (sw, sh) = fmt.sub_wh();
+        Self {
+            n_c: 1usize << fmt.log2_chroma_tb(log2),
+            blocks: fmt.chroma_blocks(),
+            cx: x / sw,
+            cy: y / sh,
+            cw_cu: n_cb / sw,
+        }
+    }
+}
+
+/// Code the stacked chroma blocks of one inter transform block for
+/// both components: `(cb_levels, cr_levels, cb_recon, cr_recon,
+/// dist, rate)` — the level vectors concatenate the blocks (upper
+/// first, the [`TuNode::cbf_halves`] layout), the reconstructions
+/// are the blocks pasted into one `n_c x (blocks * n_c)` buffer.
+#[allow(clippy::type_complexity)]
+fn code_inter_chroma_tbs(
+    ctx: &SliceCtx<'_>,
+    bufs: &InterCuBufs<'_>,
+    tbs: &ChromaTbs,
+    log2_c: u32,
+    qp_c: u32,
+    lambda: u64,
+) -> (Vec<i32>, Vec<i32>, Vec<u16>, Vec<u16>, u64, u64) {
+    let n = tbs.n_c;
+    let mut out_lv = [Vec::new(), Vec::new()];
+    let mut out_rc = [Vec::new(), Vec::new()];
+    let mut dist = 0u64;
+    let mut rate = 0u64;
+    for (k, (src_p, pred_p, comp)) in [
+        (bufs.src_cb, bufs.pred_cb, Component::Cb),
+        (bufs.src_cr, bufs.pred_cr, Component::Cr),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c_idx = k as u8 + 1;
+        let mut levels = Vec::with_capacity(n * n * tbs.blocks);
+        let mut recon = Vec::with_capacity(n * n * tbs.blocks);
+        for v in 0..tbs.blocks {
+            let cy = tbs.cy + v * n;
+            let src = sub_block(src_p, tbs.cw_cu, tbs.cx, cy, n);
+            let pred = sub_block(pred_p, tbs.cw_cu, tbs.cx, cy, n);
+            let tools = TbTools::new(ctx, bufs.model, lambda, false, log2_c, c_idx, 0);
+            let mut rc = [0u16; MAXB * MAXB];
+            let lv = code_tb(&src, &pred, n, qp_c, comp, PredMode::Inter, tools, &mut rc);
+            dist += ssd(&rc[..n * n], &src);
+            rate += rate_proxy(&lv) + 1;
+            levels.extend(lv);
+            recon.extend_from_slice(&rc[..n * n]);
+        }
+        out_lv[k] = levels;
+        out_rc[k] = recon;
+    }
+    let [cb_lv, cr_lv] = out_lv;
+    let [cb_rc, cr_rc] = out_rc;
+    (cb_lv, cr_lv, cb_rc, cr_rc, dist, rate)
+}
+
+/// The §7.3.8.8 inter residual quadtree under a prediction: at each
+/// node the unsplit TU competes against the four-child split under
+/// SSD + λ·bins (`inter_split` forces the depth-0 split of a
+/// non-2Nx2N CU with `max_transform_hierarchy_depth_inter == 0`).
+/// Chroma follows the picture's chroma format: coded in place at
+/// every node that has chroma blocks (`SampleFmt::chroma_in_place`),
+/// two stacked blocks per component at 4:2:2, and — at 4:2:0 / 4:2:2
+/// — the 4x4 chroma of a `log2 == 3` split deferred to the parent.
+/// Returns `(node, node-local recon, dist, rate_bins)`.
 #[allow(clippy::too_many_arguments)]
 fn inter_rqt(
     ctx: &SliceCtx<'_>,
@@ -2152,9 +2726,12 @@ fn inter_rqt(
     qp_c: u32,
     lambda: u64,
 ) -> (TuNode, LocalRecon, u64, u64) {
+    let fmt = ctx.fmt;
+    let (sw, sh) = fmt.sub_wh();
     let max_tb = ctx.cfg.max_tb_log2();
     let split_forced = log2 > max_tb || (inter_split && depth == 0);
     let split_allowed = log2 <= max_tb && log2 > 2 && depth < max_depth && !split_forced;
+    let has_chroma = fmt.has_chroma();
 
     let leaf_eval = || -> (TuNode, LocalRecon, u64, u64) {
         let n = 1usize << log2;
@@ -2162,7 +2739,8 @@ fn inter_rqt(
         let src_y = sub_block(bufs.src_y, n_cb, x, y, n);
         let pred_y = sub_block(bufs.pred_y, n_cb, x, y, n);
         let tools = |c_idx: u8| TbTools::new(ctx, bufs.model, lambda, false, log2, c_idx, 0);
-        let (y_lv, y_rc) = code_tb(
+        let mut y_rc = vec![0u16; n * n];
+        let y_lv = code_tb(
             &src_y,
             &pred_y,
             n,
@@ -2170,6 +2748,7 @@ fn inter_rqt(
             Component::Luma,
             PredMode::Inter,
             tools(0),
+            &mut y_rc,
         );
         let mut dist = ssd(&y_rc, &src_y);
         let mut rate = rate_proxy(&y_lv) + 1;
@@ -2178,34 +2757,12 @@ fn inter_rqt(
             cb: Vec::new(),
             cr: Vec::new(),
         };
-        let (cb_lv, cr_lv) = if log2 >= 3 {
-            let hc = n / 2;
-            let src_cb = sub_block(bufs.src_cb, n_cb / 2, x / 2, y / 2, hc);
-            let pred_cb = sub_block(bufs.pred_cb, n_cb / 2, x / 2, y / 2, hc);
-            let chroma_tools =
-                |c_idx: u8| TbTools::new(ctx, bufs.model, lambda, false, log2 - 1, c_idx, 0);
-            let (cb_lv, cb_rc) = code_tb(
-                &src_cb,
-                &pred_cb,
-                hc,
-                qp_c,
-                Component::Cb,
-                PredMode::Inter,
-                chroma_tools(1),
-            );
-            let src_cr = sub_block(bufs.src_cr, n_cb / 2, x / 2, y / 2, hc);
-            let pred_cr = sub_block(bufs.pred_cr, n_cb / 2, x / 2, y / 2, hc);
-            let (cr_lv, cr_rc) = code_tb(
-                &src_cr,
-                &pred_cr,
-                hc,
-                qp_c,
-                Component::Cr,
-                PredMode::Inter,
-                chroma_tools(2),
-            );
-            dist += ssd(&cb_rc, &src_cb) + ssd(&cr_rc, &src_cr);
-            rate += rate_proxy(&cb_lv) + rate_proxy(&cr_lv) + 2;
+        let (cb_lv, cr_lv) = if has_chroma && fmt.chroma_in_place(log2) {
+            let tbs = ChromaTbs::of(&fmt, n_cb, x, y, log2);
+            let (cb_lv, cr_lv, cb_rc, cr_rc, d, r) =
+                code_inter_chroma_tbs(ctx, bufs, &tbs, fmt.log2_chroma_tb(log2), qp_c, lambda);
+            dist += d;
+            rate += r;
             local.cb = cb_rc;
             local.cr = cr_rc;
             (cb_lv, cr_lv)
@@ -2227,14 +2784,19 @@ fn inter_rqt(
     let split_eval = || -> (TuNode, LocalRecon, u64, u64) {
         let half = 1usize << (log2 - 1);
         let n = 1usize << log2;
+        let (ncw, nch) = (n / sw, n / sh);
         let mut children: Vec<TuNode> = Vec::with_capacity(4);
         let mut local = LocalRecon {
             y: vec![0u16; n * n],
-            cb: vec![0u16; (n / 2) * (n / 2)],
-            cr: vec![0u16; (n / 2) * (n / 2)],
+            cb: vec![0u16; if has_chroma { ncw * nch } else { 0 }],
+            cr: vec![0u16; if has_chroma { ncw * nch } else { 0 }],
         };
         let mut dist = 0u64;
         let mut rate = 0u64;
+        // The children carry their own chroma when a `half` luma block
+        // has chroma blocks of its own (every size at 4:4:4; above 4x4
+        // luma at 4:2:0 / 4:2:2).
+        let children_own_chroma = has_chroma && fmt.chroma_in_place(log2 - 1);
         for &(zx, zy) in &Z_OFFSETS {
             let (node, child, d, r) = inter_rqt(
                 ctx,
@@ -2251,59 +2813,22 @@ fn inter_rqt(
             );
             // Paste the child's luma into the node-local recon.
             rect_paste(&mut local.y, n, zx * half, zy * half, half, half, &child.y);
-            if log2 > 3 {
-                rect_paste(
-                    &mut local.cb,
-                    n / 2,
-                    zx * half / 2,
-                    zy * half / 2,
-                    half / 2,
-                    half / 2,
-                    &child.cb,
-                );
-                rect_paste(
-                    &mut local.cr,
-                    n / 2,
-                    zx * half / 2,
-                    zy * half / 2,
-                    half / 2,
-                    half / 2,
-                    &child.cr,
-                );
+            if children_own_chroma {
+                let (hcw, hch) = (half / sw, half / sh);
+                rect_paste(&mut local.cb, ncw, zx * hcw, zy * hch, hcw, hch, &child.cb);
+                rect_paste(&mut local.cr, ncw, zx * hcw, zy * hch, hcw, hch, &child.cr);
             }
             children.push(node);
             dist += d;
             rate += r;
         }
-        // Deferred 4x4 chroma at a log2 == 3 split parent.
-        let (cb_lv, cr_lv) = if log2 == 3 {
-            let n_cb = bufs.n_cb;
-            let src_cb = sub_block(bufs.src_cb, n_cb / 2, x / 2, y / 2, 4);
-            let pred_cb = sub_block(bufs.pred_cb, n_cb / 2, x / 2, y / 2, 4);
-            let chroma_tools =
-                |c_idx: u8| TbTools::new(ctx, bufs.model, lambda, false, 2, c_idx, 0);
-            let (cb_lv, cb_rc) = code_tb(
-                &src_cb,
-                &pred_cb,
-                4,
-                qp_c,
-                Component::Cb,
-                PredMode::Inter,
-                chroma_tools(1),
-            );
-            let src_cr = sub_block(bufs.src_cr, n_cb / 2, x / 2, y / 2, 4);
-            let pred_cr = sub_block(bufs.pred_cr, n_cb / 2, x / 2, y / 2, 4);
-            let (cr_lv, cr_rc) = code_tb(
-                &src_cr,
-                &pred_cr,
-                4,
-                qp_c,
-                Component::Cr,
-                PredMode::Inter,
-                chroma_tools(2),
-            );
-            dist += ssd(&cb_rc, &src_cb) + ssd(&cr_rc, &src_cr);
-            rate += rate_proxy(&cb_lv) + rate_proxy(&cr_lv) + 2;
+        // Deferred 4x4 chroma at a log2 == 3 split parent (4:2:0 / 4:2:2).
+        let (cb_lv, cr_lv) = if has_chroma && !children_own_chroma {
+            let tbs = ChromaTbs::of(&fmt, bufs.n_cb, x, y, log2);
+            let (cb_lv, cr_lv, cb_rc, cr_rc, d, r) =
+                code_inter_chroma_tbs(ctx, bufs, &tbs, fmt.log2_chroma_tb(log2), qp_c, lambda);
+            dist += d;
+            rate += r;
             local.cb = cb_rc;
             local.cr = cr_rc;
             (cb_lv, cr_lv)
@@ -2385,22 +2910,28 @@ fn code_inter_cu(
     depth: u32,
     ctb_qp: i32,
 ) -> CuCoded {
-    debug_assert!(
-        ctx.fmt.is_yuv420_8(),
-        "the inter coder is 4:2:0 8-bit (the intra quadtree coder is format-general)"
-    );
     let n = 1usize << log2;
     let qp_y = ctx.qp_y_prime(ctb_qp);
     let qp_c = ctx.qp_c_prime(ctb_qp);
     let lambda = ctx.lambda_of(ctb_qp);
     let lambda_me = crate::encoder::rate::motion_lambda(lambda);
     let mv_ctx = ctx.mv_ctx.expect("inter slice has motion context");
-    let (cw, cx0, cy0) = (ctx.cw(), x0 / 2, y0 / 2);
+    // Chroma geometry per the picture's chroma format: the CU's
+    // chroma block is `n / SubWidthC` x `n / SubHeightC` (empty for
+    // monochrome).
+    let (sub_w, sub_h) = ctx.fmt.sub_wh();
+    let has_chroma = ctx.fmt.has_chroma();
+    let (cw, cx0, cy0) = (ctx.cw(), x0 / sub_w, y0 / sub_h);
+    let (ncw, nch) = if has_chroma {
+        (n / sub_w, n / sub_h)
+    } else {
+        (0, 0)
+    };
     let (max_y, max_c) = (ctx.fmt.max_luma(), ctx.fmt.max_chroma());
     let src = [
         extract(ctx.src[0], ctx.width, x0, y0, n),
-        extract(ctx.src[1], cw, cx0, cy0, n / 2),
-        extract(ctx.src[2], cw, cx0, cy0, n / 2),
+        extract_rect(ctx.src[1], cw, cx0, cy0, ncw, nch),
+        extract_rect(ctx.src[2], cw, cx0, cy0, ncw, nch),
     ];
 
     let geom = PuGeometry {
@@ -2610,8 +3141,8 @@ fn code_inter_cu(
             let mut pus = [PuSyntax::Merge { merge_idx: 0 }; 2];
             let mut motions_r: Vec<PuMotion> = Vec::with_capacity(2);
             let mut pred_y = vec![0i32; n * n];
-            let mut pred_cb = vec![0i32; (n / 2) * (n / 2)];
-            let mut pred_cr = vec![0i32; (n / 2) * (n / 2)];
+            let mut pred_cb = vec![0i32; ncw * nch];
+            let mut pred_cr = vec![0i32; ncw * nch];
             let mut motion_rate = if part_is_amp(part) { 5u64 } else { 3u64 };
             for (k, r) in rects.iter().enumerate() {
                 let g = PuGeometry {
@@ -2682,24 +3213,26 @@ fn code_inter_cu(
                     r.n_pb_w,
                     r.n_pb_h,
                 );
-                blit(
-                    &mut pred_cb,
-                    n / 2,
-                    (r.x_pb - x0) / 2,
-                    (r.y_pb - y0) / 2,
-                    &p.cb,
-                    r.n_pb_w / 2,
-                    r.n_pb_h / 2,
-                );
-                blit(
-                    &mut pred_cr,
-                    n / 2,
-                    (r.x_pb - x0) / 2,
-                    (r.y_pb - y0) / 2,
-                    &p.cr,
-                    r.n_pb_w / 2,
-                    r.n_pb_h / 2,
-                );
+                if has_chroma {
+                    blit(
+                        &mut pred_cb,
+                        ncw,
+                        (r.x_pb - x0) / sub_w,
+                        (r.y_pb - y0) / sub_h,
+                        &p.cb,
+                        r.n_pb_w / sub_w,
+                        r.n_pb_h / sub_h,
+                    );
+                    blit(
+                        &mut pred_cr,
+                        ncw,
+                        (r.x_pb - x0) / sub_w,
+                        (r.y_pb - y0) / sub_h,
+                        &p.cr,
+                        r.n_pb_w / sub_w,
+                        r.n_pb_h / sub_h,
+                    );
+                }
                 pus[k] = pu_syntax;
                 motions_r.push(motion);
                 motion_rate += rate_k;
@@ -2726,17 +3259,22 @@ fn code_inter_cu(
         let mode = if log2 == 6 {
             search_mode_64(ctx, st, x0, y0, None)
         } else {
-            let marked = gather_luma_refs(ctx, &st.recon.y, x0, y0, n);
+            let mpm = mpm_list(ctx, st, x0, y0);
+            let TbScratch { pred, refs, .. } = &mut *st.scratch;
+            gather_luma_refs(ctx, &st.recon, x0, y0, n, refs);
             if ctx.cfg.intra_rd == 0 {
-                search_best_mode(&ctx.fmt, &marked, &src[0]).0
+                search_best_mode(&ctx.fmt, refs, &src[0], pred)
             } else {
-                let mpm = mpm_list(ctx, st, x0, y0);
-                rough_intra_modes(&ctx.fmt, &marked, &src[0], n, &mpm, lambda_me, 1)[0]
+                rough_intra_modes(&ctx.fmt, refs, &src[0], &mpm, lambda_me, 1, pred).modes[0]
             }
         };
         // Predict + code the whole CU as its (possibly forced-split)
         // intra transform tree, on a scratch copy of the recon rect.
         let before = st.snapshot(ctx, x0, y0, n);
+        // The derived chroma mode (intra_chroma_pred_mode 4): the luma
+        // mode through the Table 8-3 remap at 4:2:2.
+        let mode_c =
+            crate::binarization::derive_intra_pred_mode_c(4, mode, ctx.fmt.chroma_format_idc == 2);
         let (tree, dist, rate) = intra_rqt(
             ctx,
             st,
@@ -2746,17 +3284,18 @@ fn code_inter_cu(
             0,
             ctx.cfg.th_depth_intra,
             mode,
-            mode,
+            mode_c,
             qp_y,
             qp_c,
             lambda,
         );
         let recon = LocalRecon {
-            y: rect_copy(&st.recon.y, ctx.width, x0, y0, n, n),
-            cb: rect_copy(&st.recon.cb, cw, cx0, cy0, n / 2, n / 2),
-            cr: rect_copy(&st.recon.cr, cw, cx0, cy0, n / 2, n / 2),
+            y: rect_copy(&st.recon.y, ctx.width, x0, st.recon.ly(y0), n, n),
+            cb: rect_copy(&st.recon.cb, cw, cx0, st.recon.cy(cy0), ncw, nch),
+            cr: rect_copy(&st.recon.cr, cw, cx0, st.recon.cy(cy0), ncw, nch),
         };
         st.restore(ctx, &before);
+        st.recycle(before);
         cands.push(InterCand {
             kind: TreeCuKind::Intra {
                 modes: [mode; 4],
@@ -2776,9 +3315,12 @@ fn code_inter_cu(
         .expect("at least the skip candidate");
 
     // ---- commit ----
-    store(&mut st.recon.y, ctx.width, x0, y0, n, &chosen.recon.y);
-    store(&mut st.recon.cb, cw, cx0, cy0, n / 2, &chosen.recon.cb);
-    store(&mut st.recon.cr, cw, cx0, cy0, n / 2, &chosen.recon.cr);
+    let (ly0, lcy0) = (st.recon.ly(y0), st.recon.cy(cy0));
+    store(&mut st.recon.y, ctx.width, x0, ly0, n, &chosen.recon.y);
+    if has_chroma {
+        store_rect(&mut st.recon.cb, cw, cx0, lcy0, ncw, nch, &chosen.recon.cb);
+        store_rect(&mut st.recon.cr, cw, cx0, lcy0, ncw, nch, &chosen.recon.cr);
+    }
     let is_skip = matches!(chosen.kind, TreeCuKind::Skip { .. });
     match &chosen.kind {
         TreeCuKind::Intra { modes, nxn, .. } => {
@@ -2888,6 +3430,9 @@ fn code_quadtree(
     depth: u32,
     ctb_qp: i32,
 ) -> (CuNode, u64) {
+    if ctx.cfg.speed > 0 && ctx.fmt.chroma_format_idc == 1 {
+        return fast::code_quadtree(ctx, st, x0, y0, log2, depth, ctb_qp);
+    }
     let n = 1usize << log2;
     let fits = x0 + n <= ctx.width && y0 + n <= ctx.height;
     let min_cb = ctx.cfg.min_cb_log2();
@@ -2933,21 +3478,26 @@ fn code_quadtree(
     let leaf_cost = leaf_cost + lambda;
     // Skip-CU shortcut: a skip whose prediction is already tight will
     // not be beaten by four coded children (deterministic bound).
-    if let CuNode::Leaf(cu) = &leaf_node {
-        if matches!(cu.kind, TreeCuKind::Skip { .. }) && cu.cost <= (n * n) as u64 * 2 {
-            return (leaf_node, leaf_cost);
-        }
+    if let CuNode::Leaf(cu) = &leaf_node
+        && matches!(cu.kind, TreeCuKind::Skip { .. })
+        && cu.cost <= (n * n) as u64 * 2
+    {
+        st.recycle(before);
+        return (leaf_node, leaf_cost);
     }
     let after_leaf = st.snapshot(ctx, x0, y0, n);
     st.restore(ctx, &before);
+    st.recycle(before);
     let (split_node, split_cost) = code_split(ctx, st);
     let split_cost = split_cost + lambda;
-    if leaf_cost <= split_cost {
+    let out = if leaf_cost <= split_cost {
         st.restore(ctx, &after_leaf);
         (leaf_node, leaf_cost)
     } else {
         (split_node, split_cost)
-    }
+    };
+    st.recycle(after_leaf);
+    out
 }
 
 // ---------------------------------------------------------------------
@@ -2991,11 +3541,7 @@ fn qp_walk(ctx: &SliceCtx<'_>, plans: &[CuNode], ctb_qps: &[i32], aq_on: bool) -
                 delta_coded = true;
             }
             let qp_y = if aq_on {
-                if delta_coded {
-                    ctb_qp
-                } else {
-                    qp_prev
-                }
+                if delta_coded { ctb_qp } else { qp_prev }
             } else {
                 ctx.qp
             };
@@ -3521,8 +4067,16 @@ impl Emitter<'_, '_> {
                 let cbf_luma = TuNode::any_nonzero(y_lv);
                 // Chroma coded in place at this node, else (a 4x4 luma
                 // leaf of a 4:2:0 / 4:2:2 tree) the parent's flags.
+                // The root call opens the parent gates (`true, true`)
+                // so that a depth-0 node's own flags are signalled; a
+                // picture without chroma has no chroma flags at all, so
+                // its leaves never inherit "chroma coded" from them —
+                // §7.3.8.10 `cbfChroma` is 0 when ChromaArrayType == 0
+                // and a depth-0 inter `cbf_luma` is then inferred.
                 let in_place = fmt.chroma_in_place(log2);
-                let any_chroma = if in_place {
+                let any_chroma = if !fmt.has_chroma() {
+                    false
+                } else if in_place {
                     cbf_cb || cbf_cr
                 } else {
                     parent_cbf_cb || parent_cbf_cr || parent_lower[0] || parent_lower[1]
@@ -3889,7 +4443,8 @@ fn code_tile(ctx: &SliceCtx<'_>, job: &TileJob, slice_type_raw: u8, cu_qp_delta:
                 contexts: coder.ctxs.residual.clone(),
             });
         }
-        let (node, _cost) = code_quadtree(ctx, &mut st, x0, y0, ctx.cfg.ctb_log2, 0, ctb_qp);
+        let (mut node, _cost) = code_quadtree(ctx, &mut st, x0, y0, ctx.cfg.ctb_log2, 0, ctb_qp);
+        node.release_zero_levels();
         if let Some((coder, qp_prev)) = shadow.as_mut() {
             let mut qg = QgState {
                 coded: false,
@@ -3968,12 +4523,25 @@ fn code_tile_wpp(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let mut st = EncState::new(&ctx.fmt, ctx.width, ctx.height, ctx.cfg.ctb_log2);
                 loop {
                     let r = next_row.fetch_add(1, Ordering::SeqCst);
                     if r >= rows {
                         break;
                     }
+                    // The worker's row window: the CTB row it decides
+                    // plus the row above (merged in from the picture
+                    // state as the wavefront advances) — never a
+                    // whole-picture copy per worker.
+                    let y_top = (row0 + r.saturating_sub(1)) * ctb;
+                    let y_end = ((row0 + r + 1) * ctb).min(ctx.height);
+                    let mut st = EncState::new_band(
+                        &ctx.fmt,
+                        ctx.width,
+                        ctx.height,
+                        ctx.cfg.ctb_log2,
+                        y_top,
+                        y_end - y_top,
+                    );
                     let mut plans = Vec::with_capacity(cols);
                     let mut ctb_qps = Vec::with_capacity(cols);
                     let mut shadow: Option<(EntropyCoder, i32)> = None;
@@ -4002,12 +4570,12 @@ fn code_tile_wpp(
                             // spatial neighbour T is available.
                             let mut coder =
                                 EntropyCoder::new(init_type(slice_type_raw, false), ctx.qp);
-                            if r > 0 && ctx.wpp_sync_available(ts) {
-                                if let Some(ctxs) =
+                            if r > 0
+                                && ctx.wpp_sync_available(ts)
+                                && let Some(ctxs) =
                                     stored[r - 1].lock().expect("stored contexts").as_ref()
-                                {
-                                    coder.ctxs = ctxs.clone();
-                                }
+                            {
+                                coder.ctxs = ctxs.clone();
                             }
                             shadow = Some((coder, ctx.qp));
                         }
@@ -4016,8 +4584,9 @@ fn code_tile_wpp(
                         st.rdoq_model = shadow.as_ref().map(|(coder, _)| RdoqModel {
                             contexts: coder.ctxs.residual.clone(),
                         });
-                        let (node, _cost) =
+                        let (mut node, _cost) =
                             code_quadtree(ctx, &mut st, x0, y0, ctx.cfg.ctb_log2, 0, ctb_qp);
+                        node.release_zero_levels();
                         if let Some((coder, qp_prev)) = shadow.as_mut() {
                             let mut qg = QgState {
                                 coded: false,
@@ -4094,25 +4663,30 @@ fn merge_rect(
     let (master, tile) = (to, from);
     let (sw, sh) = ctx.fmt.sub_wh();
     let (cw, cx0, cy0) = (ctx.cw(), x0 / sw, y0 / sh);
-    let y = rect_copy(&tile.recon.y, ctx.width, x0, y0, w, h);
-    rect_paste(&mut master.recon.y, ctx.width, x0, y0, w, h, &y);
+    let y = rect_copy(&tile.recon.y, ctx.width, x0, tile.recon.ly(y0), w, h);
+    let mly0 = master.recon.ly(y0);
+    rect_paste(&mut master.recon.y, ctx.width, x0, mly0, w, h, &y);
     if ctx.fmt.has_chroma() {
-        let cb = rect_copy(&tile.recon.cb, cw, cx0, cy0, w / sw, h / sh);
-        rect_paste(&mut master.recon.cb, cw, cx0, cy0, w / sw, h / sh, &cb);
-        let cr = rect_copy(&tile.recon.cr, cw, cx0, cy0, w / sw, h / sh);
-        rect_paste(&mut master.recon.cr, cw, cx0, cy0, w / sw, h / sh, &cr);
+        let (tcy0, mcy0) = (tile.recon.cy(cy0), master.recon.cy(cy0));
+        let cb = rect_copy(&tile.recon.cb, cw, cx0, tcy0, w / sw, h / sh);
+        rect_paste(&mut master.recon.cb, cw, cx0, mcy0, w / sw, h / sh, &cb);
+        let cr = rect_copy(&tile.recon.cr, cw, cx0, tcy0, w / sw, h / sh);
+        rect_paste(&mut master.recon.cr, cw, cx0, mcy0, w / sw, h / sh, &cr);
     }
     let field = tile.field.snapshot_rect(x0, y0, w, h);
     master.field.restore_rect(x0, y0, w, h, &field);
     let modes = tile.modes.snapshot_rect(x0, y0, w, h);
     master.modes.restore_rect(x0, y0, w, h, &modes);
     let bx1 = (x0 + w).div_ceil(4).min(master.w_cells);
-    let by1 = (y0 + h).div_ceil(4).min(master.h_cells);
+    let by1 = (y0 + h).div_ceil(4).min(master.pic_h_cells);
     for by in y0 / 4..by1 {
+        let (mrow, trow) = (
+            (by - master.cell_origin) * master.w_cells,
+            (by - tile.cell_origin) * tile.w_cells,
+        );
         for bx in x0 / 4..bx1 {
-            let c = by * master.w_cells + bx;
-            master.ct_depth[c] = tile.ct_depth[c];
-            master.skip[c] = tile.skip[c];
+            master.ct_depth[mrow + bx] = tile.ct_depth[trow + bx];
+            master.skip[mrow + bx] = tile.skip[trow + bx];
         }
     }
 }
@@ -4134,11 +4708,21 @@ fn code_picture(
     let ctb = 1usize << ctx.cfg.ctb_log2;
     let jobs = tile_jobs(ctx);
     let workers = ctx.threads.min(jobs.len()).max(1);
-    // A single-tile WPP picture fans its CTB rows out instead (the
-    // CTU-level rate feedback reads the running size of everything
-    // coded before, so it stays serial).
-    let wpp_parallel =
-        ctx.threads > 1 && ctx.cfg.wpp && jobs.len() == 1 && ctx.ctu_rc.is_none() && ctbs_y > 1;
+    // A single-tile picture fans its CTB rows out in a wavefront
+    // instead. The decisions of a CTB read the picture state of its
+    // left, above-left, above and above-right neighbours only — and,
+    // under RDOQ, the entropy contexts at its start, which follow the
+    // wavefront exactly when the stream is coded with WPP (each row
+    // then starts from the row above's stored contexts). Without RDOQ
+    // nothing entropy-side enters a decision, so any single-tile
+    // picture qualifies, WPP syntax or not. The CTU-level rate
+    // feedback reads the running size of everything coded before and
+    // stays serial.
+    let wpp_parallel = ctx.threads > 1
+        && (ctx.cfg.wpp || !ctx.cfg.rdoq)
+        && jobs.len() == 1
+        && ctx.ctu_rc.is_none()
+        && ctbs_y > 1;
     let outs: Vec<TileOut> = if wpp_parallel {
         vec![code_tile_wpp(
             ctx,
@@ -4233,7 +4817,18 @@ fn code_picture(
 
     // ---- §8.7 loop filters ----
     let walk = qp_walk(ctx, &plans, &ctb_qps, cu_qp_delta);
-    let recon = st.recon.clone();
+    // The emission reads the decision state's cells and modes, never
+    // its samples: hand the planes over instead of copying them.
+    let recon = std::mem::replace(
+        &mut st.recon,
+        ReconPlanes {
+            y: Vec::new(),
+            cb: Vec::new(),
+            cr: Vec::new(),
+            y_origin: 0,
+            c_origin: 0,
+        },
+    );
     let mut out = CodedPicture {
         plans,
         ctb_qps,
@@ -4278,6 +4873,7 @@ fn code_picture(
                     w_cells: walk.w_cells,
                 }),
                 tile_ids: tile_ids.as_deref(),
+                deblock_sweep: ctx.cfg.speed == 0,
             },
             lf,
         );
@@ -4324,7 +4920,7 @@ fn emit_slice_data(
                     .tile_id(ctx.tiling.ctb_addr_rs_to_ts(other as u32))
                     == ctx.tiling.tile_id(ctb_idx as u32)
             };
-            let can_left = rs % ctbs_x > 0 && same_tile(rs - 1);
+            let can_left = !rs.is_multiple_of(ctbs_x) && same_tile(rs - 1);
             let can_up = rs / ctbs_x > 0 && same_tile(rs - ctbs_x);
             encode_sao_ctb_fmt(
                 &mut coder.w,
@@ -4423,9 +5019,12 @@ pub(crate) fn encode_intra_picture_tree_wide(
     aq: u8,
     ctu_rc: Option<u64>,
 ) -> Result<IntraEncodedAuWide, IntraEncodeError> {
-    let tree = cfg.tree.expect("tree config present");
+    let tree = cfg
+        .tree
+        .expect("tree config present")
+        .fit_tiles(width, height);
     let fmt = cfg.fmt;
-    if width == 0 || height == 0 || width % 16 != 0 || height % 16 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(16) || !height.is_multiple_of(16) {
         return Err(IntraEncodeError::BadDimensions { width, height });
     }
     if !fmt.qp_range().contains(&qp) {
@@ -4540,24 +5139,9 @@ fn make_tiling(width: usize, height: usize, cfg: &TreeCfg) -> PictureTiling {
     let ctb = 1usize << cfg.ctb_log2;
     let ctbs_x = width.div_ceil(ctb) as u32;
     let ctbs_y = height.div_ceil(ctb) as u32;
-    // A grid the picture cannot hold (more columns / rows than CTBs,
-    // or explicit spans past the edge) falls back to a single tile.
-    let params = cfg.tiles.params();
-    let fits = u32::from(cfg.tiles.cols) <= ctbs_x
-        && u32::from(cfg.tiles.rows) <= ctbs_y
-        && (cfg.tiles.uniform
-            || (params
-                .column_width_minus1
-                .iter()
-                .map(|w| w + 1)
-                .sum::<u32>()
-                < ctbs_x
-                && params.row_height_minus1.iter().map(|h| h + 1).sum::<u32>() < ctbs_y));
-    let params = if fits {
-        params
-    } else {
-        TilingParams::single_tile()
-    };
+    // The caller's configuration went through `fit_tiles`: its grid
+    // fits the picture.
+    let params = cfg.fit_tiles(width, height).tiles.params();
     PictureTiling::new(
         ctbs_x,
         ctbs_y,
@@ -4573,45 +5157,51 @@ fn make_tiling(width: usize, height: usize, cfg: &TreeCfg) -> PictureTiling {
 /// Encode one P / B frame as a quadtree TRAIL_R slice (the tree twin
 /// of [`crate::encoder::inter::encode_inter_slice`]).
 pub(crate) fn encode_inter_slice_tree(
-    frame: &YuvFrame<'_>,
+    frame: &YuvFrameWide<'_>,
     spec: &SliceSpec<'_>,
     width: usize,
     height: usize,
-) -> (Vec<u8>, FrameRecon, FrameStats) {
-    let tree = spec.tree.expect("tree config present");
+) -> (Vec<u8>, WideRecon, FrameStats) {
+    let tree = spec
+        .tree
+        .expect("tree config present")
+        .fit_tiles(width, height);
+    let fmt = spec.fmt;
     let ctb = 1usize << tree.ctb_log2;
-    let aq_deltas = crate::encoder::aq::ctb_aq_deltas(frame.y, width, height, spec.aq, ctb);
+    let aq_deltas = crate::encoder::aq::ctb_aq_deltas_wide(
+        frame.y,
+        width,
+        height,
+        spec.aq,
+        ctb,
+        fmt.bit_depth_luma,
+    );
     let tiling = make_tiling(width, height, &tree);
     let scaling = scaling_lists_for(tree.scaling_lists).map(|(d, _)| d.scaling_factors(1));
 
-    let to_u16 = |p: &[u8]| -> Vec<u16> { p.iter().map(|&v| u16::from(v)).collect() };
-    let to_planes = |list: &[(i32, &FrameRecon)]| -> Vec<RefPlanes> {
-        list.iter()
-            .map(|&(_, rec)| RefPlanes {
-                y: to_u16(&rec.y),
-                cb: to_u16(&rec.cb),
-                cr: to_u16(&rec.cr),
-                width,
-                height,
-            })
-            .collect()
-    };
-    let refs_l0 = to_planes(&spec.l0);
-    let refs_l1 = to_planes(&spec.l1);
+    let refs_l0 = crate::encoder::inter::ref_planes(&spec.l0, width, height, fmt);
+    let refs_l1 = crate::encoder::inter::ref_planes(&spec.l1, width, height, fmt);
     // Explicit weighted prediction: fade-fitted tables per reference,
     // luma-weighted reference copies for the motion search.
     let wp_tables = tree.weighted_pred.then(|| {
-        let l0: Vec<&FrameRecon> = spec.l0.iter().map(|&(_, r)| r).collect();
-        let l1: Vec<&FrameRecon> = spec.l1.iter().map(|&(_, r)| r).collect();
-        crate::encoder::wp::estimate(frame, &l0, &l1, width, height)
+        let l0: Vec<&WideRecon> = spec.l0.iter().map(|&(_, r)| r).collect();
+        let l1: Vec<&WideRecon> = spec.l1.iter().map(|&(_, r)| r).collect();
+        crate::encoder::wp::estimate_wide(frame, &l0, &l1, width, height, fmt)
     });
     let me_planes = wp_tables.as_ref().map(|t| {
         (
-            crate::encoder::wp::weighted_ref_planes(&refs_l0, &t.l0),
-            crate::encoder::wp::weighted_ref_planes(&refs_l1, &t.l1),
+            crate::encoder::wp::weighted_luma_planes(&refs_l0, &t.l0),
+            crate::encoder::wp::weighted_luma_planes(&refs_l1, &t.l1),
         )
     });
-    let (me_refs_l0, me_refs_l1): (&[RefPlanes], &[RefPlanes]) = match &me_planes {
+    let me_owned: Option<(Vec<RefPlanes<'_>>, Vec<RefPlanes<'_>>)> =
+        me_planes.as_ref().map(|(a, b)| {
+            (
+                crate::encoder::wp::with_luma(a, &refs_l0),
+                crate::encoder::wp::with_luma(b, &refs_l1),
+            )
+        });
+    let (me_refs_l0, me_refs_l1): (&[RefPlanes<'_>], &[RefPlanes<'_>]) = match &me_owned {
         Some((a, b)) => (a, b),
         None => (&refs_l0, &refs_l1),
     };
@@ -4620,13 +5210,7 @@ pub(crate) fn encode_inter_slice_tree(
     let n_l0 = l0_pocs.len() as i32;
     let n_l1 = l1_pocs.len() as i32;
     let two_sided = spec.b_slice && l0_pocs != l1_pocs;
-    let list_pocs = |list: usize| -> &Vec<i32> {
-        if list == 0 {
-            &l0_pocs
-        } else {
-            &l1_pocs
-        }
-    };
+    let list_pocs = |list: usize| -> &Vec<i32> { if list == 0 { &l0_pocs } else { &l1_pocs } };
     let ref_poc = |list: usize, ref_idx: i32| -> i32 {
         usize::try_from(ref_idx)
             .ok()
@@ -4663,14 +5247,13 @@ pub(crate) fn encode_inter_slice_tree(
         two_versions_curr_pic: false,
         is_curr_pic: &|_, _| false,
     };
-    let (wy, wcb, wcr) = (widen(frame.y), widen(frame.cb), widen(frame.cr));
     let ctx = SliceCtx {
         cfg: tree,
-        fmt: SampleFmt::YUV420_8,
+        fmt,
         amp: spec.big_cu,
         width,
         height,
-        src: [&wy, &wcb, &wcr],
+        src: [frame.y, frame.cb, frame.cr],
         qp: spec.qp,
         aq_deltas: &aq_deltas,
         ctu_rc: spec.ctu_rc,
@@ -4714,7 +5297,7 @@ pub(crate) fn encode_inter_slice_tree(
     let CodedPicture {
         recon, st, stats, ..
     } = coded;
-    let mut recon = recon.into_frame_recon();
+    let mut recon = recon.into_wide_recon();
     recon.motion_field = Some(st.field);
     (w.finish(), recon, stats)
 }
@@ -4759,7 +5342,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::encoder::inter::YuvFrame;
+    use crate::encoder::inter::{FrameRecon, YuvFrame};
     use crate::sequence::decode_annexb_sequence;
 
     fn planes(w: usize, h: usize, seed: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -4813,7 +5396,11 @@ mod tests {
     fn planes_fmt(fmt: &SampleFmt, w: usize, h: usize) -> [Vec<u16>; 3] {
         let tex = |x: usize, y: usize, seed: usize, bd: u8| -> u16 {
             let v = (x * 3 + y * 5 + seed * 7) % 256;
-            let block = if (x / 20 + y / 14) % 3 == 0 { 40 } else { 0 };
+            let block = if (x / 20 + y / 14).is_multiple_of(3) {
+                40
+            } else {
+                0
+            };
             let ripple = ((x * y + seed) % 9) as u32;
             let s8 = (v / 2 + block) as u32;
             // Scale to the depth and add sub-8-bit detail.
@@ -5288,6 +5875,104 @@ mod tests {
         let serial = intra(1);
         assert_eq!(intra(2), serial, "intra, 2 workers");
         assert_eq!(intra(4), serial, "intra, 4 workers");
+    }
+
+    /// A picture coded WITHOUT wavefront syntax is still decided in a
+    /// wavefront under a thread budget when RDOQ is off (no decision
+    /// reads the entropy state then): the bytes equal the serial pass
+    /// on a P / B GOP and on an intra still, with and without the
+    /// filters and AQ.
+    #[test]
+    fn tree_wavefront_without_wpp_syntax_matches_serial() {
+        use crate::encoder::inter::LowDelayPEncoder;
+        let (w, h) = (112, 80);
+        let frames = scene(w, h, 3);
+        let cfg = TreeCfg::new(16)
+            .expect("ctb")
+            .with_sign_hiding(true)
+            .with_tu_depth(2, 2)
+            .with_intra_rd(2);
+        assert!(!cfg.wpp && !cfg.rdoq);
+        let encode = |threads: usize| -> Vec<u8> {
+            let mut enc = LowDelayPEncoder::new(w, h, 30, 0)
+                .expect("encoder")
+                .with_tree(cfg)
+                .with_b_slices(true)
+                .with_aq(1)
+                .with_loop_filters(LoopFilterCfg::all())
+                .with_threads(threads);
+            let mut stream = Vec::new();
+            for (y, cb, cr) in &frames {
+                stream.extend_from_slice(
+                    &enc.encode_frame(&YuvFrame { y, cb, cr }).expect("frame").au,
+                );
+            }
+            stream
+        };
+        let serial = encode(1);
+        assert_eq!(encode(2), serial, "2 workers");
+        assert_eq!(encode(5), serial, "5 workers");
+        assert_eq!(decode_annexb_sequence(&serial).expect("decode").len(), 3);
+
+        for (fmt, ctb) in [
+            (SampleFmt::YUV420_8, 64usize),
+            (SampleFmt::new(2, 10).expect("format"), 32),
+        ] {
+            let planes = planes_fmt(&fmt, 160, 144);
+            let intra = |threads: usize| -> Vec<u8> {
+                let sps = SpsCfg {
+                    min_cb_log2: 3,
+                    tree: Some(TreeCfg::new(ctb).expect("ctb").with_intra_rd(2)),
+                    fmt,
+                    threads,
+                    ..SpsCfg::legacy(1)
+                };
+                crate::encoder::intra::encode_idr_intra_au_wide(
+                    [&planes[0], &planes[1], &planes[2]],
+                    160,
+                    144,
+                    27,
+                    &sps,
+                    &LoopFilterCfg::default(),
+                    0,
+                    None,
+                )
+                .expect("encode")
+                .au
+            };
+            let serial = intra(1);
+            assert_eq!(intra(3), serial, "intra CTB {ctb}, 3 workers");
+            assert_eq!(intra(8), serial, "intra CTB {ctb}, 8 workers");
+        }
+    }
+
+    /// A tile grid the picture cannot hold (2x2 on a picture one CTB
+    /// high) falls back to a single tile in the PPS as well as in the
+    /// slice data: the stream decodes, intra and inter (found by the
+    /// `encode_budget` fuzz target — the PPS used to announce the grid
+    /// while the slice coder dropped it).
+    #[test]
+    fn tree_tile_grid_larger_than_the_picture_falls_back_everywhere() {
+        use crate::encoder::inter::LowDelayPEncoder;
+        let (w, h) = (96, 48);
+        let frames = scene(w, h, 2);
+        let cfg = TreeCfg::new(64)
+            .expect("ctb")
+            .with_tiles(TileLayout::uniform(2, 2));
+        let mut enc = LowDelayPEncoder::new(w, h, 40, 0)
+            .expect("encoder")
+            .with_tree(cfg);
+        let mut stream = Vec::new();
+        for (y, cb, cr) in &frames {
+            stream.extend_from_slice(&enc.encode_frame(&YuvFrame { y, cb, cr }).expect("frame").au);
+        }
+        assert_eq!(decode_annexb_sequence(&stream).expect("decode").len(), 2);
+        // Two CTB columns still take a 2x1 grid.
+        assert!(cfg.fit_tiles(w, h).tiles == TileLayout::single());
+        let wide = TreeCfg::new(16)
+            .expect("ctb")
+            .with_tiles(TileLayout::uniform(2, 2));
+        assert!(wide.fit_tiles(w, h).tiles.on());
     }
 
     #[test]

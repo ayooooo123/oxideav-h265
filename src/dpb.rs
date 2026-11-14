@@ -52,8 +52,9 @@ pub struct DpbEntry {
     pub picture: Picture,
     /// The per-PU motion field — the §8.5.3.2.9 collocated arrays
     /// (`PredFlagLXCol`, `MvLXCol`, the per-cell reference-picture POC
-    /// identity standing in for `RefIdxLXCol` → `refPicListCol`).
-    pub motion: MotionField,
+    /// identity standing in for `RefIdxLXCol` → `refPicListCol`),
+    /// shared (a frame-threaded decode snapshots the DPB per picture).
+    pub motion: std::sync::Arc<MotionField>,
 }
 
 impl DpbEntry {
@@ -187,6 +188,11 @@ impl Dpb {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The stored entries, for patching a frame-threaded picture in.
+    pub(crate) fn entries_mut(&mut self) -> &mut [DpbEntry] {
+        &mut self.entries
     }
 
     /// Borrow the stored entries (output / bumping inspection).
@@ -432,10 +438,12 @@ impl Dpb {
         );
         let mut list0 = apply_list_modification(&temp0, active0, params.list_entry_l0);
         // Equation 8-9 closing clause.
-        if params.curr_pic_ref_enabled && params.list_entry_l0.is_none() && num_temp0 > active0 {
-            if let Some(last) = list0.last_mut() {
-                *last = Some(CURR_PIC);
-            }
+        if params.curr_pic_ref_enabled
+            && params.list_entry_l0.is_none()
+            && num_temp0 > active0
+            && let Some(last) = list0.last_mut()
+        {
+            *last = Some(CURR_PIC);
         }
 
         let list1 = if params.is_b {
@@ -642,7 +650,7 @@ mod tests {
             layer_id: 0,
             marking,
             picture: Picture::new(16, 16, 1, 8, 8),
-            motion: MotionField::new(16, 16),
+            motion: MotionField::new(16, 16).into(),
         }
     }
 
@@ -887,7 +895,7 @@ mod tests {
         let mut dpb = Dpb::new();
         dpb.insert(entry(0, Marking::ShortTerm)); // index 0 (past)
         dpb.insert(entry(4, Marking::ShortTerm)); // index 1 (future)
-                                                  // Current POC 2; list0 references the past pic only ⇒ no backward.
+        // Current POC 2; list0 references the past pic only ⇒ no backward.
         let past_only = RefPicLists {
             list0: vec![Some(0)],
             list1: None,

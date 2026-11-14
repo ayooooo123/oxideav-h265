@@ -26,10 +26,16 @@ fn cisco_tiles(name: &str) {
     let threaded = decode(2);
     assert_eq!(serial.len(), 100, "{name}: complete output");
     assert_eq!(threaded.len(), serial.len(), "{name}: threaded frame count");
-    let different: Vec<_> = serial.iter().zip(&threaded).enumerate()
+    let different: Vec<_> = serial
+        .iter()
+        .zip(&threaded)
+        .enumerate()
         .filter_map(|(i, (a, b))| (a.poc != b.poc || a.picture != b.picture).then_some(i))
         .collect();
-    assert!(different.is_empty(), "{name}: frames differing at two threads: {different:?}");
+    assert!(
+        different.is_empty(),
+        "{name}: frames differing at two threads: {different:?}"
+    );
 }
 
 #[test]

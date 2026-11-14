@@ -68,7 +68,7 @@ fn segments() -> [Segment; 5] {
 fn expected() -> Vec<(u32, u32, PixelFormat)> {
     segments()
         .iter()
-        .flat_map(|s| std::iter::repeat((s.width, s.height, s.format)).take(s.frames))
+        .flat_map(|s| std::iter::repeat_n((s.width, s.height, s.format), s.frames))
         .collect()
 }
 
@@ -126,6 +126,9 @@ fn receive_all(dec: &mut dyn Decoder, expected: &[(u32, u32, PixelFormat)], seen
                 assert_geometry(&frame, want, *seen);
                 *seen += 1;
             }
+            // A shape change is announced by a `Frame::StreamParams`
+            // event ahead of its first frame.
+            Ok(event) if event.is_stream_params() => {}
             Ok(_) => panic!("non-video frame"),
             Err(Error::NeedMore | Error::Eof) => return,
             Err(e) => panic!("receive: {e}"),

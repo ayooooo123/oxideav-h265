@@ -337,7 +337,7 @@ fn level_idc_for_tiles(cols: u32, rows: u32) -> u8 {
 /// which per A.3.3 also indicates Main 10 Still Picture conformance.
 #[cfg_attr(not(test), allow(dead_code))] // the layered self-built streams use it
 pub(crate) fn write_ptl_cfg(w: &mut BitWriter, level_idc: u8, still: bool) {
-    write_ptl_layout(w, level_idc, still, PcmLayout::default());
+    write_ptl_layout(w, level_idc, false, still, PcmLayout::default());
 }
 
 /// §7.3.3 `profile_tier_level( 1, 0 )` for a sample layout: 8-bit
@@ -353,11 +353,17 @@ pub(crate) fn write_ptl_cfg(w: &mut BitWriter, level_idc: u8, still: bool) {
 /// `general_one_picture_only_constraint_flag` (the Main 4:4:4 Still
 /// Picture / Main 4:4:4 16 Still Picture rows; for the other layouts a
 /// strictly tighter indication of the same row).
-pub(crate) fn write_ptl_layout(w: &mut BitWriter, level_idc: u8, still: bool, layout: PcmLayout) {
+pub(crate) fn write_ptl_layout(
+    w: &mut BitWriter,
+    level_idc: u8,
+    high_tier: bool,
+    still: bool,
+    layout: PcmLayout,
+) {
     let main_family = layout.chroma_format_idc == 1 && layout.bit_depth == 8;
     let main10 = layout.chroma_format_idc == 1 && layout.bit_depth == 10;
     w.put_bits(0, 2); // general_profile_space
-    w.put_bit(0); // general_tier_flag
+    w.put_bit(u8::from(high_tier)); // general_tier_flag
     if main_family {
         write_ptl_main_tail(w, level_idc, still);
         return;
@@ -401,8 +407,8 @@ pub(crate) fn write_ptl_layout(w: &mut BitWriter, level_idc: u8, still: bool, la
 /// `general_profile_space` / `general_tier_flag`.
 fn write_ptl_main_tail(w: &mut BitWriter, level_idc: u8, still: bool) {
     w.put_bits(if still { 3 } else { 1 }, 5); // general_profile_idc
-                                              // general_profile_compatibility_flag[0..32]: Main (1) is also
-                                              // decodable by Main 10 (2) decoders; a still adds flag 3.
+    // general_profile_compatibility_flag[0..32]: Main (1) is also
+    // decodable by Main 10 (2) decoders; a still adds flag 3.
     let mut compat: u32 = 0;
     compat |= 1 << (31 - 1); // flag[1] — Main
     compat |= 1 << (31 - 2); // flag[2] — Main 10
@@ -414,9 +420,9 @@ fn write_ptl_main_tail(w: &mut BitWriter, level_idc: u8, still: bool) {
     w.put_bit(0); // general_interlaced_source_flag
     w.put_bit(1); // general_non_packed_constraint_flag
     w.put_bit(1); // general_frame_only_constraint_flag
-                  // Compatibility flag 2 set: general_reserved_zero_7bits,
-                  // general_one_picture_only_constraint_flag,
-                  // general_reserved_zero_35bits (43 bits).
+    // Compatibility flag 2 set: general_reserved_zero_7bits,
+    // general_one_picture_only_constraint_flag,
+    // general_reserved_zero_35bits (43 bits).
     w.put_bits(0, 7);
     w.put_bit(u8::from(still)); // general_one_picture_only_constraint_flag
     w.put_bits(0, 32);
@@ -424,7 +430,7 @@ fn write_ptl_main_tail(w: &mut BitWriter, level_idc: u8, still: bool) {
     // Profile 1 / 3: general_inbld_flag = 0.
     w.put_bit(0);
     w.put_bits(u32::from(level_idc), 8); // general_level_idc
-                                         // max_sub_layers_minus1 == 0: no sub-layer PTL syntax.
+    // max_sub_layers_minus1 == 0: no sub-layer PTL syntax.
 }
 
 /// §7.3.2.1 — the minimal single-layer VPS with explicit `vps_max_dec_pic_buffering_minus1[0]` /
@@ -440,6 +446,7 @@ pub(crate) fn write_vps_cfg(
 ) -> Vec<u8> {
     write_vps_layout(
         level_idc,
+        false,
         max_dec_pic_buffering_minus1,
         max_num_reorder_pics,
         still,
@@ -452,6 +459,7 @@ pub(crate) fn write_vps_cfg(
 /// sample layout ([`write_ptl_layout`]).
 pub(crate) fn write_vps_layout(
     level_idc: u8,
+    high_tier: bool,
     max_dec_pic_buffering_minus1: u32,
     max_num_reorder_pics: u32,
     still: bool,
@@ -466,7 +474,7 @@ pub(crate) fn write_vps_layout(
     w.put_bits(0, 3); // vps_max_sub_layers_minus1
     w.put_bit(1); // vps_temporal_id_nesting_flag
     w.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
-    write_ptl_layout(&mut w, level_idc, still, layout);
+    write_ptl_layout(&mut w, level_idc, high_tier, still, layout);
     w.put_bit(1); // vps_sub_layer_ordering_info_present_flag
     w.ue(max_dec_pic_buffering_minus1); // vps_max_dec_pic_buffering_minus1[0]
     w.ue(max_num_reorder_pics); // vps_max_num_reorder_pics[0]
@@ -497,7 +505,7 @@ fn write_sps(
     w.put_bits(u32::from(ids.vps), 4); // sps_video_parameter_set_id
     w.put_bits(0, 3); // sps_max_sub_layers_minus1
     w.put_bit(1); // sps_temporal_id_nesting_flag
-    write_ptl_layout(&mut w, level_idc, still, layout);
+    write_ptl_layout(&mut w, level_idc, false, still, layout);
     w.ue(u32::from(ids.sps)); // sps_seq_parameter_set_id
     w.ue(u32::from(layout.chroma_format_idc)); // chroma_format_idc
     if layout.chroma_format_idc == 3 {
@@ -1117,7 +1125,7 @@ fn encode_au_wide(
         return Err(PcmEncodeError::BadDimensions { width, height });
     }
     let segments = opts.segments;
-    if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(CTB) || !height.is_multiple_of(CTB) {
         return Err(PcmEncodeError::BadDimensions { width, height });
     }
     let total_ctbs = (width / CTB) * (height / CTB);
@@ -1276,9 +1284,9 @@ mod tests {
         assert_eq!(level_idc_for_dims(8000, 5000), 189); // 40 MP -> level 6.3
         assert_eq!(level_idc_for_dims(12000, 10000), 210); // 120 MP -> level 7
         assert_eq!(level_idc_for_dims(16000, 16000), 216); // beyond level 7's MaxLumaPs
-                                                           // 4096 x 64 = 262 144 samples fit level 3 (552 960) but the
-                                                           // width exceeds Sqrt( 552 960 * 8 ) = 2103; level 4 allows
-                                                           // Sqrt( 2 228 224 * 8 ) = 4222.
+        // 4096 x 64 = 262 144 samples fit level 3 (552 960) but the
+        // width exceeds Sqrt( 552 960 * 8 ) = 2103; level 4 allows
+        // Sqrt( 2 228 224 * 8 ) = 4222.
         assert_eq!(level_idc_for_dims(4096, 64), 120);
         assert_eq!(level_idc_for_dims(2048, 64), 90); // 131 072 samples, side 2048 <= 2103
     }

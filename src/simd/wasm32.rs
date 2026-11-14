@@ -84,14 +84,19 @@ pub(super) fn filter16<S: In16, D: WasmOut, const TAPS: usize>(
     }
     let last = (h - 1)
         .checked_mul(src_stride)
-        .and_then(|rows| (TAPS - 1).checked_mul(step).and_then(|taps| rows.checked_add(taps)))
+        .and_then(|rows| {
+            (TAPS - 1)
+                .checked_mul(step)
+                .and_then(|taps| rows.checked_add(taps))
+        })
         .and_then(|base| base.checked_add(w - 1));
     if last.map_or(true, |last| last >= src.len()) {
         return false;
     }
     let src = src.as_ptr().cast::<i16>();
     let dst = dst.as_mut_ptr();
-    let bi8 = TAPS == 8 && k[0] == 0 && k[1] == 0 && k[2] == 0 && k[5] == 0 && k[6] == 0 && k[7] == 0;
+    let bi8 =
+        TAPS == 8 && k[0] == 0 && k[1] == 0 && k[2] == 0 && k[5] == 0 && k[6] == 0 && k[7] == 0;
     let kv: [v128; TAPS] = core::array::from_fn(|t| i16x8_splat(k[t]));
     for y in 0..h {
         let row = y * src_stride;
@@ -119,8 +124,14 @@ pub(super) fn filter16<S: In16, D: WasmOut, const TAPS: usize>(
                         let v3 = v128_load(base.add(3 * step).cast());
                         let v4 = v128_load(base.add(4 * step).cast());
                         (
-                            i32x4_add(i32x4_extmul_low_i16x8(v3, kv[3]), i32x4_extmul_low_i16x8(v4, kv[4])),
-                            i32x4_add(i32x4_extmul_high_i16x8(v3, kv[3]), i32x4_extmul_high_i16x8(v4, kv[4])),
+                            i32x4_add(
+                                i32x4_extmul_low_i16x8(v3, kv[3]),
+                                i32x4_extmul_low_i16x8(v4, kv[4]),
+                            ),
+                            i32x4_add(
+                                i32x4_extmul_high_i16x8(v3, kv[3]),
+                                i32x4_extmul_high_i16x8(v4, kv[4]),
+                            ),
                         )
                     } else {
                         let v0 = v128_load(base.cast());
@@ -344,7 +355,10 @@ pub(super) fn add_residual_row(dst: &mut [u16], res: &[i32], max: i32) -> bool {
             );
             let hi = i32x4_min(
                 i32x4_max(
-                    i32x4_add(u32x4_extend_high_u16x8(cur), v128_load(rp.add(i + 4).cast())),
+                    i32x4_add(
+                        u32x4_extend_high_u16x8(cur),
+                        v128_load(rp.add(i + 4).cast()),
+                    ),
                     zero,
                 ),
                 top,
@@ -436,7 +450,8 @@ fn luma_strong(v: [v128; 8], tc: i32) -> [v128; 8] {
 #[inline(always)]
 fn luma_weak(v: [v128; 8], (dep, deq): (u8, u8), tc: i32, max: i32) -> [v128; 8] {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
-    let clamp = |x: v128, lo: i32, hi: i32| i32x4_max(i32x4_min(x, i32x4_splat(hi)), i32x4_splat(lo));
+    let clamp =
+        |x: v128, lo: i32, hi: i32| i32x4_max(i32x4_min(x, i32x4_splat(hi)), i32x4_splat(lo));
     let one = i32x4_splat(1);
     let delta = i32x4_shr(
         i32x4_add(

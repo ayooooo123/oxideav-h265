@@ -18,36 +18,51 @@ use std::collections::BTreeMap;
 
 use crate::availability::{PictureTiling, TilingParams};
 use crate::bitreader::BitReader;
-use crate::cabac::{init_type, CabacEngine};
+use crate::cabac::{CabacEngine, init_type};
 use crate::ctx_init::SliceContexts;
-use crate::decode::LayeredPictureInputs;
+use crate::decode::{LayeredPictureInputs, UnavailableFormat};
 use crate::decode::{PictureHeaderInfo, PictureSequenceState, SliceRefParams};
 use crate::dpb::{DpbEntry, LongTermEntry, Marking, RefPicLists};
-use crate::ilref::{resample_motion, resample_picture, IlRefGeometry, LayerFormat};
+use crate::ilref::{
+    ColourMapping, IlRefGeometry, LayerFormat, colour_map_picture, resample_motion,
+    resample_picture,
+};
 use crate::inter_pred::WpListWeights;
 use crate::inter_recon::{
-    reconstruct_inter_picture, InterSliceContext, PictureReconstructor, PlacedInterCtu,
-    RefListAccess, SliceWpTables,
+    InterSliceContext, PictureReconstructor, PlacedInterCtu, RefListAccess, SliceWpTables,
+    reconstruct_inter_picture,
 };
+use crate::motion::MotionField;
 use crate::nal::{NalError, NalIter, NalUnit};
-use crate::picture::Picture;
+use crate::out_shape::{OutShape, ShapeTraits};
+use crate::picture::{Picture, Plane};
 use crate::poc::NalKind;
 use crate::pps::{PicParameterSet, PpsError};
 use crate::recon::{ReconError, ReconParams};
 use crate::residual::ResidualCodingError;
+use crate::scaling_list::ScalingListData;
 use crate::slice::SliceLayerContext;
 use crate::slice::{SliceError, SliceLongTermRefPicSource, SliceSegmentHeader, SliceType};
 use crate::slice_data::{
-    decode_coding_tree_unit_in_picture, end_of_slice_segment_flag, CodingTreeUnit,
-    PictureParseState, SliceDataParams,
+    CodingTreeUnit, PictureParseState, SliceDataParams, decode_coding_tree_unit_in_picture,
+    end_of_slice_segment_flag,
 };
 use crate::sps::{
     MaterializedShortTermRefPicSet, SeqParameterSet, ShortTermRefPicSetMaterializeError, SpsError,
 };
 use crate::vps::HevcVps;
 
+mod frame_threads;
 mod wavefront;
 pub(crate) use wavefront::filter_picture_parallel;
+
+/// A picture handed to a frame-thread worker.
+#[derive(Debug)]
+struct InFlightJob {
+    /// The handle its DPB / output stand-ins carry.
+    pending: crate::progress::Pending,
+    handle: std::thread::JoinHandle<frame_threads::JobOutput>,
+}
 
 /// NAL unit type: video parameter set (Table 7-1).
 const NAL_VPS: u8 = 32;
@@ -62,6 +77,7 @@ const NAL_EOB: u8 = 37;
 
 /// Errors from the whole-bitstream decode driver.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SequenceError {
     /// Annex B demux / NAL header error.
     Nal(NalError),
@@ -149,6 +165,7 @@ impl From<ShortTermRefPicSetMaterializeError> for SequenceError {
 
 /// One decoded picture with its output-ordering keys.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DecodedFrame {
     /// Index of the coded video sequence this picture belongs to
     /// (incremented at each IRAP with `NoRaslOutputFlag == 1`).
@@ -175,6 +192,12 @@ pub struct DecodedFrame {
     pub au_index: u64,
     /// Packet PTS associated with the access unit that carried this picture.
     pub pts: Option<i64>,
+    /// §C.5.2.2 `NoOutputOfPriorPicsFlag`: this IRAP picture (signalled
+    /// `no_output_of_prior_pics_flag`, or a CRA after an end of
+    /// sequence) empties the DPB without output — the pictures of
+    /// earlier coded video sequences a consumer has not output yet when
+    /// it reaches this one in decode order are dropped.
+    pub no_output_of_prior_pics: bool,
 }
 
 /// A §7.4.3.2.1 output cropping rectangle in luma samples: the
@@ -259,7 +282,7 @@ impl DecodedFrame {
 }
 
 /// One slice segment of the picture being assembled.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SegmentData {
     nal_type: u8,
     temporal_id: u8,
@@ -277,6 +300,7 @@ struct SegmentData {
 /// The default decodes every layer of the highest output layer set and
 /// outputs that set's output layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum LayerTarget {
     /// The highest output layer set of the VPS (`NumOutputLayerSets − 1`).
     #[default]
@@ -289,6 +313,13 @@ pub enum LayerTarget {
     /// One view by `ViewId` (Annex G): the first layer carrying it, as
     /// [`Self::Layer`].
     View(u16),
+    /// Every layer of layer set `ls_idx` (F.7.4.3.1 `LayerSetLayerIdList`;
+    /// clamped to the last one), decoded and output — whatever the
+    /// output layer sets built on that layer set select. This is how a
+    /// primary picture and its auxiliary pictures (an alpha or depth
+    /// layer, `AuxId > 0`) come out together when the VPS names only
+    /// one of them an output layer.
+    LayerSet(usize),
 }
 
 /// The layers selected by a [`LayerTarget`] against the active VPS.
@@ -331,7 +362,14 @@ impl LayerPlan {
             LayerTarget::View(v) => layer_of_view(v),
             _ => None,
         };
-        let (mut decode, output) = if let Some(l) = single_layer {
+        let (mut decode, output) = if let LayerTarget::LayerSet(ls) = target {
+            let sets = &m.layer_set_layer_id_list;
+            let ids = sets
+                .get(ls.min(sets.len().saturating_sub(1)))
+                .cloned()
+                .unwrap_or_default();
+            (ids.clone(), ids)
+        } else if let Some(l) = single_layer {
             let mut d = m
                 .id_ref_layer
                 .get(usize::from(l))
@@ -353,7 +391,7 @@ impl LayerPlan {
                         .map_or(&[][..], Vec::as_slice)
                         .iter(),
                 )
-                .filter(|(_, &n)| n)
+                .filter(|&(_, &n)| n)
                 .map(|(&id, _)| id)
                 .collect();
             let decode = if necessary.is_empty() {
@@ -399,6 +437,11 @@ struct LayerState {
 /// bytes (h2645_parse.c `get_bit_length`, get_bits.h
 /// `get_bits_bytesize`). A final standalone `0x80` byte is no part of it.
 fn parameter_set_source(header: &crate::nal::NalHeader, rbsp: &[u8]) -> Vec<u8> {
+    parameter_set_source_of(header.nuh_layer_id, header.temporal_id, rbsp)
+}
+
+/// [`parameter_set_source`] from the NAL header fields.
+fn parameter_set_source_of(nuh_layer_id: u8, temporal_id: u8, rbsp: &[u8]) -> Vec<u8> {
     let size = rbsp
         .iter()
         .rposition(|&b| b != 0)
@@ -406,7 +449,7 @@ fn parameter_set_source(header: &crate::nal::NalHeader, rbsp: &[u8]) -> Vec<u8> 
     let span = rbsp[..size].last().map_or(0, |&last| {
         (8 * size - (last.trailing_zeros() as usize + 1)).div_ceil(8)
     });
-    let mut source = vec![header.nuh_layer_id, header.temporal_id];
+    let mut source = vec![nuh_layer_id, temporal_id];
     source.extend_from_slice(&rbsp[..span]);
     source
 }
@@ -447,6 +490,12 @@ pub struct SequenceDecoder {
     /// The last SPS identity handed out.
     sps_identities: u64,
     pps: BTreeMap<u8, PicParameterSet>,
+    /// Non-base-layer SPS RBSPs (`(nuh_layer_id, rbsp)`) that arrived
+    /// before the VPS their F.7.3.2.2.1 inference reads — parsed when
+    /// that VPS arrives (§7.4.2.4.2 only requires a parameter set to
+    /// be AVAILABLE before its activation, not to arrive after the
+    /// VPS; an `lhvC` record may order its arrays SPS before VPS).
+    deferred_sps: Vec<(u8, Vec<u8>)>,
     state: PictureSequenceState,
     frames: Vec<DecodedFrame>,
     pending: Vec<SegmentData>,
@@ -468,11 +517,30 @@ pub struct SequenceDecoder {
     /// An end-of-sequence / end-of-bitstream NAL was seen; the next IRAP
     /// picture starts a new coded video sequence with `NoRaslOutputFlag == 1`.
     eos_seen: bool,
-    /// §C.5.2.2 `no_output_of_prior_pics_flag`: an IRAP signaled or
-    /// inferred discarding of prior unoutput pictures in the DPB.
-    no_output_prior: bool,
     /// PTS of the packet currently being fed.
     packet_pts: Option<i64>,
+    /// Frame threading: the pictures whose slice data workers are
+    /// decoding, in decode order.
+    inflight: std::collections::VecDeque<InFlightJob>,
+    /// A worker's decode error not reported yet (it surfaces from the
+    /// next fallible call).
+    deferred_error: Option<SequenceError>,
+    /// Set while a flush decodes the last pending picture (it decodes on
+    /// the calling thread, with every reference complete).
+    flushing: bool,
+    /// The VUI output traits of each `(cvs_index, nuh_layer_id)` whose
+    /// pictures have been decoded (an SPS stays active for a whole
+    /// coded video sequence of its layer, §7.4.2.4.2).
+    traits: BTreeMap<(u32, u8), ShapeTraits>,
+    /// The scaling list data (SPS form, PPS form) of the parameter sets
+    /// active for each layer's most recent picture — the source of the
+    /// F.7.4.3.2.1 / F.7.4.3.3.1 scaling list inference.
+    layer_scaling: BTreeMap<u8, (Option<ScalingListData>, Option<ScalingListData>)>,
+    /// The F.8.1.8 source of external base layer pictures.
+    external_base: Option<ExternalBaseSource>,
+    /// Output the pictures of a layer whose `LayerInitializedFlag` is
+    /// still 0 ([`Self::set_output_uninitialized_layers`]).
+    output_uninitialized_layers: bool,
 }
 
 /// The sample planes and motion fields of pictures that left the DPB
@@ -491,10 +559,11 @@ impl SpareBuffers {
 
     /// Keep a plane buffer that no picture shares any more.
     fn keep_plane(&mut self, plane: std::sync::Arc<Vec<u16>>) {
-        if let Ok(buf) = std::sync::Arc::try_unwrap(plane) {
-            if buf.capacity() > 0 && self.planes.len() < Self::MAX_PLANES {
-                self.planes.push(buf);
-            }
+        if let Ok(buf) = std::sync::Arc::try_unwrap(plane)
+            && buf.capacity() > 0
+            && self.planes.len() < Self::MAX_PLANES
+        {
+            self.planes.push(buf);
         }
     }
 
@@ -505,7 +574,10 @@ impl SpareBuffers {
             self.keep_plane(plane);
         }
         if self.fields.len() < Self::MAX_FIELDS {
-            self.fields.push(entry.motion);
+            // A field a frame-thread snapshot still shares stays with it.
+            if let Ok(field) = std::sync::Arc::try_unwrap(entry.motion) {
+                self.fields.push(field);
+            }
         }
     }
 
@@ -552,11 +624,95 @@ impl SpareBuffers {
     }
 }
 
+/// One layer of a multi-layer stream ([`SequenceDecoder::layer_structure`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LayerDescription {
+    /// `nuh_layer_id`.
+    pub layer_id: u8,
+    /// `ViewId[ nuh_layer_id ]` (F.7.4.3.1.1) for a multi-view stream's
+    /// primary layers; `None` otherwise.
+    pub view_id: Option<u16>,
+    /// `IdDirectRefLayer[ nuh_layer_id ]` — the layers it predicts from.
+    pub direct_ref_layers: Vec<u8>,
+}
+
+/// A base layer picture supplied by external means (F.8.1.8) for a
+/// bitstream whose VPS has `vps_base_layer_internal_flag == 0` (hybrid
+/// scalability: the base layer is coded by another codec, or delivered
+/// apart from the HEVC enhancement layers).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ExternalBasePicture {
+    /// The decoded sample arrays of the base layer picture (its
+    /// representation format must match the VPS one for layer 0).
+    pub picture: Picture,
+}
+
+impl ExternalBasePicture {
+    /// An external base layer picture with these samples.
+    #[must_use]
+    pub fn new(picture: Picture) -> Self {
+        Self { picture }
+    }
+}
+
+/// What an external base layer source is asked for: the base layer
+/// picture of one access unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExternalBaseRequest {
+    /// Decode-order index of the access unit.
+    pub au_index: u64,
+    /// `PicOrderCntVal` of the access unit (F.8.1.9: the base picture
+    /// takes the POC of the enhancement layer pictures).
+    pub poc: i32,
+    /// `nuh_layer_id` of the picture predicting from it.
+    pub layer_id: u8,
+}
+
+/// The F.8.1.8 source closure's type.
+type ExternalBaseFn = dyn FnMut(&ExternalBaseRequest) -> Option<ExternalBasePicture> + Send;
+
+/// The boxed F.8.1.8 source closure.
+struct ExternalBaseSource(Box<ExternalBaseFn>);
+
+impl std::fmt::Debug for ExternalBaseSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExternalBaseSource")
+    }
+}
+
+impl Drop for SequenceDecoder {
+    fn drop(&mut self) {
+        for job in self.inflight.drain(..) {
+            let _ = job.handle.join();
+        }
+    }
+}
+
 impl SequenceDecoder {
     /// A fresh decoder with no activated parameter sets.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Store a parsed SPS. FFmpeg ps.c `compare_sps`: a repeat of the
+    /// stored SPS's bytes (`source`, see [`parameter_set_source`]) keeps
+    /// the stored SPS (and the identity activation compares); other
+    /// bytes replace it under a new identity.
+    fn store_sps(&mut self, source: Vec<u8>, sps: SeqParameterSet) {
+        if self
+            .sps_source
+            .get(&sps.sps_id)
+            .is_none_or(|(stored, _)| *stored != source)
+        {
+            self.sps_identities += 1;
+            self.sps_source
+                .insert(sps.sps_id, (source, self.sps_identities));
+            self.sps.insert(sps.sps_id, sps);
+        }
     }
 
     /// Bound the decoder's internal parallelism (the core
@@ -585,6 +741,78 @@ impl SequenceDecoder {
         self.plan = None;
     }
 
+    /// Output the pictures of an enhancement layer that is not
+    /// initialized yet.
+    ///
+    /// F.8.1.3 sets `LayerInitializedFlag[ nuh_layer_id ]` at the
+    /// layer's first IRAP picture whose reference layers are all
+    /// initialized, and F.8.1.6 sets `PicOutputFlag` to 0 for every
+    /// picture of a `nuh_layer_id > 0` layer decoded before that: a
+    /// layer entered at a non-IRAP picture is decoded but not output
+    /// (`DecodedFrame::output == false`) until its next IRAP. That is
+    /// the default, and what a conforming output order requires.
+    ///
+    /// With `enabled`, such pictures keep their coded `pic_output_flag`
+    /// instead — for a consumer that holds exactly the access unit it
+    /// wants shown, such as an image item whose enhancement-layer
+    /// picture is a non-IRAP picture predicted from its base-layer
+    /// picture alone. The samples are those of the F.8 decoding
+    /// process either way: temporal references the layer never decoded
+    /// are the F.8.1.7 generated pictures (mid-range samples), so a
+    /// picture that really predicts from one shows that prediction;
+    /// inter-layer prediction from the same access unit is unaffected.
+    /// The layer selection ([`LayerTarget`]) still decides which layers
+    /// are output layers; the base layer and single-layer bitstreams
+    /// are unaffected. Takes effect for the pictures pushed after the
+    /// call and survives a reset.
+    pub fn set_output_uninitialized_layers(&mut self, enabled: bool) {
+        self.output_uninitialized_layers = enabled;
+    }
+
+    /// Whether [`Self::set_output_uninitialized_layers`] is on.
+    #[must_use]
+    pub fn output_uninitialized_layers(&self) -> bool {
+        self.output_uninitialized_layers
+    }
+
+    /// Supply the base layer of a bitstream whose VPS has
+    /// `vps_base_layer_internal_flag == 0` (F.8.1.8): `source` is asked,
+    /// once per access unit whose enhancement picture predicts from layer
+    /// 0, for that access unit's decoded base picture; returning `None`
+    /// leaves the access unit without one (no inter-layer prediction from
+    /// layer 0, F.8.1.8). Without a source such a picture fails with a
+    /// missing inter-layer reference.
+    pub fn set_external_base_layer(
+        &mut self,
+        source: impl FnMut(&ExternalBaseRequest) -> Option<ExternalBasePicture> + Send + 'static,
+    ) {
+        self.external_base = Some(ExternalBaseSource(Box::new(source)));
+    }
+
+    /// The layer structure of a multi-layer stream once its VPS is
+    /// known: per VPS layer (`layer_id_in_nuh` order) its `nuh_layer_id`,
+    /// its `ViewId` when the stream is multi-view (and the layer is not
+    /// an auxiliary one), and its direct reference layers
+    /// (`IdDirectRefLayer`). `None` for a single-layer stream.
+    #[must_use]
+    pub fn layer_structure(&self) -> Option<Vec<LayerDescription>> {
+        let ext = self.active_vps()?.extension.as_ref()?;
+        let m = &ext.layers;
+        if m.layer_id_in_nuh.len() < 2 {
+            return None;
+        }
+        Some(
+            m.layer_id_in_nuh
+                .iter()
+                .map(|&id| LayerDescription {
+                    layer_id: id,
+                    view_id: (m.num_views > 1 && m.aux_id(id) == 0).then(|| m.view_id_of(id)),
+                    direct_ref_layers: m.direct_ref_layers(id).to_vec(),
+                })
+                .collect(),
+        )
+    }
+
     /// The layers this decoder decodes / outputs once a VPS has been
     /// seen: `(decoded nuh_layer_ids, output nuh_layer_ids)`.
     #[must_use]
@@ -592,6 +820,42 @@ impl SequenceDecoder {
         self.plan
             .as_ref()
             .map_or((vec![0], vec![0]), |p| (p.decode.clone(), p.output.clone()))
+    }
+
+    /// The VUI output traits of the pictures of coded video sequence
+    /// `cvs_index` in layer `layer_id` (unspecified when unknown).
+    ///
+    /// A non-base layer whose SPS signals no VUI timing / colour (the
+    /// usual Annex F layer SPS) takes the base layer's of the same
+    /// coded video sequence, field by field: the pictures of one access
+    /// unit share its timing, and the views of one stream its colour
+    /// signal.
+    pub(crate) fn frame_traits(&self, cvs_index: u32, layer_id: u8) -> ShapeTraits {
+        let own = self
+            .traits
+            .get(&(cvs_index, layer_id))
+            .copied()
+            .unwrap_or_default();
+        if layer_id == 0 {
+            return own;
+        }
+        let Some(base) = self.traits.get(&(cvs_index, 0)) else {
+            return own;
+        };
+        own.or(base)
+    }
+
+    /// Drop the output traits of coded video sequences before
+    /// `cvs_index` (none of their pictures awaits output any more).
+    pub(crate) fn forget_traits_before(&mut self, cvs_index: u32) {
+        self.traits.retain(|&(cvs, _), _| cvs >= cvs_index);
+    }
+
+    /// The output shape announced by the parameter sets before any
+    /// picture has been decoded: the lowest-id SPS (an `hvcC` record's,
+    /// or one received in band ahead of the first slice).
+    pub(crate) fn announced_shape(&self) -> Option<OutShape> {
+        self.sps.values().next().map(OutShape::of_sps)
     }
 
     /// The active VPS (the one the most recently activated SPS refers
@@ -635,6 +899,12 @@ impl SequenceDecoder {
             rbsp,
             escaped,
         } = unit;
+        // §7.4.2.2: nuh_layer_id 63 is reserved — decoders ignore all
+        // data that follows it in a NAL unit (the unit does not even
+        // delimit a picture or an access unit).
+        if header.nuh_layer_id == 63 {
+            return Ok(());
+        }
         if header.is_vcl() {
             // §7.4.2.4.4 / F.7.4.2.4.4: a VCL NAL with
             // first_slice_segment_in_pic_flag set starts a new picture;
@@ -659,7 +929,7 @@ impl SequenceDecoder {
                 // and SEI between two pictures belong to whichever
                 // access unit the next VCL NAL unit starts — they do
                 // not open one by themselves.)
-                let new_au = self.au.max_layer.map_or(true, |m| header.nuh_layer_id <= m);
+                let new_au = self.au.max_layer.is_none_or(|m| header.nuh_layer_id <= m);
                 if new_au {
                     if self.au.seen_vcl {
                         self.au.index += 1;
@@ -701,11 +971,7 @@ impl SequenceDecoder {
                 pps,
                 layer_ctx.as_ref(),
             )?;
-            let pts = if first_in_pic {
-                self.au.pts
-            } else {
-                None
-            };
+            let pts = if first_in_pic { self.au.pts } else { None };
             self.pending.push(SegmentData {
                 nal_type: header.nal_unit_type,
                 temporal_id: header.temporal_id,
@@ -742,10 +1008,13 @@ impl SequenceDecoder {
                 }
                 let vps = HevcVps::parse(&rbsp)
                     .map_err(|_| SequenceError::Malformed("video parameter set failed to parse"))?;
+                // (A first VPS replaces none: an SPS that arrived ahead of
+                // it stays.)
+                let replaced = self.vps_source.contains_key(&vps_id);
                 let dependent: Vec<u8> = self
                     .sps
                     .iter()
-                    .filter(|(_, sps)| sps.vps_id == vps.vps_id)
+                    .filter(|(_, sps)| replaced && sps.vps_id == vps.vps_id)
                     .map(|(&id, _)| id)
                     .collect();
                 for id in dependent {
@@ -753,8 +1022,20 @@ impl SequenceDecoder {
                     self.sps_source.remove(&id);
                 }
                 self.vps_source.insert(vps.vps_id, source);
-                self.vps.insert(vps.vps_id, vps);
+                let vps_id = vps.vps_id;
+                self.vps.insert(vps_id, vps);
                 self.plan = None;
+                // The SPSs parked on this VPS parse now.
+                let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_sps)
+                    .into_iter()
+                    .partition(|(_, rbsp)| rbsp.first().map(|b| b >> 4) == Some(vps_id));
+                self.deferred_sps = waiting;
+                for (layer_id, rbsp) in ready {
+                    let sps =
+                        SeqParameterSet::parse_layered(&rbsp, layer_id, self.vps.get(&vps_id))?;
+                    // Parameter sets carry TemporalId 0 (§7.4.2.2).
+                    self.store_sps(parameter_set_source_of(layer_id, 0, &rbsp), sps);
+                }
             }
             NAL_SPS => {
                 if header.nuh_layer_id == 0 {
@@ -763,25 +1044,22 @@ impl SequenceDecoder {
                 // F.7.3.2.2.1: the SPS of a non-base layer may infer its
                 // fields from the VPS it names (its leading u(4)).
                 let vps_id = rbsp.first().map(|b| b >> 4).unwrap_or(0);
-                let sps = SeqParameterSet::parse_layered(
+                let sps = match SeqParameterSet::parse_layered(
                     &rbsp,
                     header.nuh_layer_id,
                     self.vps.get(&vps_id),
-                )?;
-                // FFmpeg ps.c `compare_sps`: a repeat of the stored SPS's
-                // bytes keeps the stored SPS (and the identity activation
-                // compares); other bytes replace it under a new identity.
-                let source = parameter_set_source(&header, &rbsp);
-                if self
-                    .sps_source
-                    .get(&sps.sps_id)
-                    .map_or(true, |(stored, _)| *stored != source)
-                {
-                    self.sps_identities += 1;
-                    self.sps_source
-                        .insert(sps.sps_id, (source, self.sps_identities));
-                    self.sps.insert(sps.sps_id, sps);
-                }
+                ) {
+                    Ok(sps) => sps,
+                    Err(crate::sps::SpsError::MissingVps) if !self.vps.contains_key(&vps_id) => {
+                        // Parked until its VPS arrives.
+                        self.deferred_sps
+                            .retain(|(l, r)| !(*l == header.nuh_layer_id && r[..] == rbsp[..]));
+                        self.deferred_sps.push((header.nuh_layer_id, rbsp.to_vec()));
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                self.store_sps(parameter_set_source(&header, &rbsp), sps);
                 self.plan = None;
             }
             NAL_PPS => {
@@ -809,7 +1087,39 @@ impl SequenceDecoder {
     /// # Errors
     /// Any decode error from the pending picture.
     pub fn flush(&mut self) -> Result<(), SequenceError> {
-        self.finish_picture()
+        self.flushing = true;
+        let pending = self.finish_picture();
+        self.flushing = false;
+        let workers = self.collect_done(true);
+        pending?;
+        workers
+    }
+
+    /// Forget the stream position for a seek: drop the picture being
+    /// assembled, the pictures decoded but not taken and every
+    /// reference picture, and treat the next IRAP picture as the first
+    /// of the bitstream (§8.1.3 — a CRA starts a coded video sequence
+    /// with `NoRaslOutputFlag == 1`, its RASL pictures skipped). The
+    /// parameter sets stay in force. In-flight frame-threading workers
+    /// are waited for and their results dropped.
+    pub(crate) fn reset_stream(&mut self) {
+        self.pending.clear();
+        let _ = self.collect_done(true);
+        self.deferred_error = None;
+        self.release_references();
+        self.frames.clear();
+        self.au = AccessUnit {
+            index: self.au.index,
+            ..AccessUnit::default()
+        };
+        self.layers.clear();
+        // Picture order counts are derived afresh from the seek point.
+        self.state = PictureSequenceState::default();
+        self.packet_pts = None;
+        // The pictures after the seek start a new coded video sequence
+        // for output ordering; the first IRAP does not count again.
+        self.cvs_index += 1;
+        self.seen_picture = false;
     }
 
     /// Release every reference picture: the bitstream has ended, so no
@@ -830,18 +1140,11 @@ impl SequenceDecoder {
     /// decoder position) so the decoder can resume from a new bitstream
     /// position (e.g. after a seek). Activated parameter sets (VPS, SPS,
     /// PPS) are retained.
+    ///
+    /// # Errors
+    /// None today; the signature leaves room for one.
     pub fn reset(&mut self) -> Result<(), SequenceError> {
-        self.pending.clear();
-        self.frames.clear();
-        self.release_references();
-        self.seen_picture = false;
-        self.cvs_index = 0;
-        self.au = AccessUnit::default();
-        self.state = PictureSequenceState::default();
-        for layer in self.layers.values_mut() {
-            *layer = LayerState::default();
-        }
-        self.packet_pts = None;
+        self.reset_stream();
         Ok(())
     }
 
@@ -849,11 +1152,6 @@ impl SequenceDecoder {
     #[must_use]
     pub fn cvs_index(&self) -> u32 {
         self.cvs_index
-    }
-
-    /// Whether an IRAP picture signaled discarding prior unoutput pictures.
-    pub fn take_no_output_prior(&mut self) -> bool {
-        std::mem::take(&mut self.no_output_prior)
     }
 
     /// Set the packet-level PTS for the upcoming access unit.
@@ -872,7 +1170,73 @@ impl SequenceDecoder {
     /// `sps_max_num_reorder_pics`-deep queue; [`Self::finish`] sorts a
     /// whole sequence at once).
     pub fn take_decoded(&mut self) -> Vec<DecodedFrame> {
+        if !self.inflight.is_empty() {
+            // A worker error surfaces from the next fallible call.
+            if let Err(e) = self.collect_done(false) {
+                self.deferred_error.get_or_insert(e);
+            }
+            // Pictures still being decoded stay (with every later one,
+            // keeping decode order) until their worker is done.
+            let ready = self
+                .frames
+                .iter()
+                .position(|f| f.picture.pending().is_some())
+                .unwrap_or(self.frames.len());
+            let rest = self.frames.split_off(ready);
+            return std::mem::replace(&mut self.frames, rest);
+        }
         std::mem::take(&mut self.frames)
+    }
+
+    /// Frame threading: take the finished workers' pictures into the
+    /// DPB and the output queue in decode order — every in-flight one
+    /// when `block`, else those already done. Reports the first decode
+    /// error (a failed picture is not output).
+    fn collect_done(&mut self, block: bool) -> Result<(), SequenceError> {
+        self.collect(if block { usize::MAX } else { 0 })
+    }
+
+    /// [`Self::collect_done`] waiting for the oldest `wait_for` workers
+    /// and taking any later one already done.
+    fn collect(&mut self, mut wait_for: usize) -> Result<(), SequenceError> {
+        let mut first_err = self.deferred_error.take();
+        while let Some(front) = self.inflight.front() {
+            if wait_for == 0 && !front.handle.is_finished() {
+                break;
+            }
+            wait_for = wait_for.saturating_sub(1);
+            let job = self.inflight.pop_front().expect("a front job");
+            let out = job
+                .handle
+                .join()
+                .unwrap_or_else(|_| frame_threads::JobOutput {
+                    result: Err(SequenceError::Malformed("a picture decode worker panicked")),
+                    picture: Picture::new(0, 0, 0, 8, 8),
+                    motion: std::sync::Arc::new(crate::motion::MotionField::new(0, 0)),
+                });
+            let failed = out.result.is_err();
+            if let Err(e) = out.result {
+                first_err.get_or_insert(e);
+            }
+            let motion = out.motion;
+            for e in self.state.dpb_mut().entries_mut() {
+                if e.picture.is_pending_on(&job.pending) {
+                    e.picture = out.picture.clone();
+                    e.motion = motion.clone();
+                }
+            }
+            if failed {
+                self.frames
+                    .retain(|f| !f.picture.is_pending_on(&job.pending));
+            } else {
+                for f in &mut self.frames {
+                    if f.picture.is_pending_on(&job.pending) {
+                        f.picture = out.picture.clone();
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// `sps_max_num_reorder_pics` of the highest sub-layer of the most
@@ -892,10 +1256,10 @@ impl SequenceDecoder {
     /// # Errors
     /// Any decode error from the final pending picture.
     pub fn finish(mut self) -> Result<Vec<DecodedFrame>, SequenceError> {
-        self.finish_picture()?;
+        self.flush()?;
         // §C.5.2.2 output order: `PicOrderCntVal` order within each
         // coded video sequence, sequences in decode order.
-        let mut frames = self.frames;
+        let mut frames = std::mem::take(&mut self.frames);
         frames.sort_by_key(|f| (f.cvs_index, f.poc, f.layer_id));
         Ok(frames)
     }
@@ -920,14 +1284,37 @@ impl SequenceDecoder {
         let nal_kind = NalKind::new(indep.nal_type);
         let layer_id = indep.layer_id;
         let lstate = self.layers.get(&layer_id).copied().unwrap_or_default();
-        // §8.1.3: when a CRA/BLA starts decoding with NoRaslOutputFlag == 1,
-        // its associated RASL pictures are not output and need not be decoded.
-        // A RASL picture preceding any decoded picture in its layer cannot
-        // be decoded either.
-        if nal_kind.is_rasl() && (lstate.last_cra_no_rasl || !lstate.first_pic_decoded) {
+        // §8.1.3: a RASL picture associated with an IRAP picture whose
+        // NoRaslOutputFlag is 1 (the first picture of the bitstream, the
+        // first after a seek or an end of sequence, a BLA) is not output,
+        // and its leading references precede the random access point —
+        // it is skipped. A base-layer RASL picture preceding any decoded
+        // picture cannot be decoded either. (A non-base layer entered at
+        // a non-IRAP picture is decoded from F.8.1.7 generated pictures.)
+        if nal_kind.is_rasl()
+            && (lstate.last_cra_no_rasl || (layer_id == 0 && !lstate.first_pic_decoded))
+        {
             return Ok(());
         }
         let plan = self.plan();
+        // Frame threading: this picture's slice data goes to a worker
+        // (the reference cycle below stays on this thread, in decode
+        // order). The last picture of a flush, a tolerant decode and a
+        // multi-layer stream decode here, every reference complete.
+        // (wasm32 has no threads to hand a picture to.)
+        let frame_threaded = !cfg!(target_arch = "wasm32")
+            && self.threads > 1
+            && !self.tolerant
+            && !plan.multi_layer
+            && !self.flushing;
+        if frame_threaded {
+            // At most `threads` pictures in flight: wait for the oldest
+            // ones beyond that.
+            let excess = (self.inflight.len() + 1).saturating_sub(self.threads);
+            self.collect(excess)?;
+        } else if !self.inflight.is_empty() {
+            self.collect_done(true)?;
+        }
         let pps = self
             .pps
             .get(&indep.header.slice_pic_parameter_set_id)
@@ -953,6 +1340,46 @@ impl SequenceDecoder {
                 .map(|rf| sps_raw.with_rep_format(rf))
         });
         let sps: &SeqParameterSet = sps_override.as_ref().unwrap_or(sps_raw);
+        // F.7.4.3.2.1 / F.7.4.3.3.1: `sps_infer_scaling_list_flag` /
+        // `pps_infer_scaling_list_flag` take the scaling list data of the
+        // SPS / PPS active for the named reference layer.
+        let inherited = plan.multi_layer.then(|| {
+            let sps_ref = sps
+                .sps_infer_scaling_list_flag
+                .then_some(sps.sps_scaling_list_ref_layer_id);
+            let pps_ref = pps
+                .pps_multilayer_extension
+                .as_ref()
+                .filter(|m| m.pps_infer_scaling_list_flag)
+                .map(|m| m.pps_scaling_list_ref_layer_id);
+            let sps_data = match sps_ref {
+                Some(l) => self.layer_scaling.get(&l).and_then(|s| s.0.clone()),
+                None => sps.scaling_list_data.clone(),
+            };
+            let pps_data = match pps_ref {
+                Some(l) => self.layer_scaling.get(&l).and_then(|s| s.1.clone()),
+                None => pps.scaling_list_data.clone(),
+            };
+            (sps_ref.is_some() || pps_ref.is_some(), sps_data, pps_data)
+        });
+        let (sps_scaled, pps_scaled) = match inherited {
+            Some((inferred, sps_data, pps_data)) => {
+                self.layer_scaling
+                    .insert(layer_id, (sps_data.clone(), pps_data.clone()));
+                if inferred {
+                    let mut s = sps.clone();
+                    s.scaling_list_data = sps_data;
+                    let mut p = pps.clone();
+                    p.scaling_list_data = pps_data;
+                    (Some(s), Some(p))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        let sps: &SeqParameterSet = sps_scaled.as_ref().unwrap_or(sps);
+        let pps: &PicParameterSet = pps_scaled.as_ref().unwrap_or(pps);
 
         // §7.4.3.3.2: log2_sao_offset_scale_luma / _chroma lie in 0 ..=
         // Max( 0, BitDepth − 10 ) of the active SPS — checked here, the
@@ -1012,11 +1439,18 @@ impl SequenceDecoder {
         // not.
         let nal_kind = NalKind::new(indep.nal_type);
         let lstate = self.layers.get(&layer_id).copied().unwrap_or_default();
-        let ref_layers_initialized = ext.map_or(true, |e| {
-            e.layers
-                .direct_ref_layers(layer_id)
-                .iter()
-                .all(|&r| self.layers.get(&r).is_some_and(|l| l.initialized))
+        // F.8.1.8: an external base layer picture sets
+        // LayerInitializedFlag[ 0 ] for its access unit — with a source
+        // installed, layer 0 counts as initialized (a source declining an
+        // access unit only withdraws that picture's inter-layer
+        // reference).
+        let external_base_layer =
+            vps.is_some_and(|v| !v.base_layer_internal_flag) && self.external_base.is_some();
+        let ref_layers_initialized = ext.is_none_or(|e| {
+            e.layers.direct_ref_layers(layer_id).iter().all(|&r| {
+                (r == 0 && external_base_layer)
+                    || self.layers.get(&r).is_some_and(|l| l.initialized)
+            })
         });
         let is_cra_eos = nal_kind.is_cra() && self.eos_seen;
         let no_rasl_output = if layer_id == 0 {
@@ -1030,25 +1464,18 @@ impl SequenceDecoder {
                     && (!lstate.first_pic_decoded
                         || (!lstate.initialized && ref_layers_initialized)))
         };
-        let no_output_prior =
-            indep.header.no_output_of_prior_pics_flag == Some(true) || is_cra_eos;
-        if nal_kind.is_irap() && no_rasl_output && no_output_prior {
-            self.no_output_prior = true;
-            // §C.5.2.2: all picture storage buffers in the DPB of the layer
-            // are emptied without output of the pictures they contain.
-            let dpb_pocs: Vec<i32> = self
-                .state
-                .dpb()
-                .entries()
-                .iter()
-                .filter(|e| e.layer_id == layer_id)
-                .map(|e| e.poc)
-                .collect();
-            for f in &mut self.frames {
-                if f.layer_id == layer_id && dpb_pocs.contains(&f.poc) && f.output {
-                    f.output = false;
-                }
-            }
+        // §C.5.2.2: an IRAP picture with NoRaslOutputFlag == 1 that
+        // signals no_output_of_prior_pics_flag (or a CRA after an end of
+        // sequence, which infers it) empties the layer's picture storage
+        // buffers without output. The references go here; the pictures
+        // not output yet are the consumer's to drop when it reaches this
+        // picture in decode order (`DecodedFrame::no_output_of_prior_pics`
+        // — decided there so that it does not depend on how far the
+        // frame-thread workers have got).
+        let no_output_of_prior_pics = nal_kind.is_irap()
+            && no_rasl_output
+            && (indep.header.no_output_of_prior_pics_flag == Some(true) || is_cra_eos);
+        if no_output_of_prior_pics {
             self.state.dpb_mut().unmark_layer(layer_id);
         }
         if layer_id == 0 {
@@ -1105,6 +1532,21 @@ impl SequenceDecoder {
                 .header
                 .poc_msb_cycle_val_present_flag
                 .then_some(indep.header.poc_msb_cycle_val),
+            // F.8.1.7: the first picture of a non-base layer takes
+            // generated pictures for the references the layer never
+            // decoded — as does every later picture of a layer still
+            // not initialized when such pictures are output.
+            generate_unavailable: (plan.multi_layer
+                && layer_id > 0
+                && (!lstate.first_pic_decoded
+                    || (self.output_uninitialized_layers && !initialized)))
+                .then(|| UnavailableFormat {
+                    width: geom.width as usize,
+                    height: geom.height as usize,
+                    chroma_array_type: geom.chroma_array_type,
+                    bit_depth_luma: sps.bit_depth_luma(),
+                    bit_depth_chroma: sps.bit_depth_chroma(),
+                }),
             ..LayeredPictureInputs::default()
         };
         // Entries re-marked "used for long-term reference" for this
@@ -1112,6 +1554,10 @@ impl SequenceDecoder {
         // and the temporary Annex H resampled entries (removed after).
         let mut il_marked: Vec<(usize, Marking)> = Vec::new();
         let mut il_temporary: Vec<usize> = Vec::new();
+        // The placeholder of an F.8.1.8 external base layer picture:
+        // (DPB index, in RefPicSetInterLayer0, position in that set,
+        // current format, sample prediction enabled).
+        let mut external_slot: Option<(usize, bool, usize, LayerFormat, bool)> = None;
         if let Some(e) = ext {
             let curr_view = e.layers.view_id_of(layer_id);
             let base_view = e.layers.view_id_of(0);
@@ -1119,31 +1565,6 @@ impl SequenceDecoder {
                 let ref_view = e.layers.view_id_of(ref_layer);
                 let set0 = (curr_view <= base_view && curr_view <= ref_view)
                     || (curr_view >= base_view && curr_view >= ref_view);
-                let idx = self
-                    .au
-                    .pictures
-                    .iter()
-                    .find(|(l, _)| *l == ref_layer)
-                    .map(|(_, i)| *i)
-                    .ok_or(SequenceError::Malformed(
-                        "inter-layer reference picture missing from the access unit",
-                    ))?;
-                let entry = &self.state.dpb().entries()[idx];
-                // H.8.1.4: a reference layer of another size / offset /
-                // phase / bit depth / chroma format is resampled into a
-                // temporary ilRefPic entry (removed after the picture).
-                let ml = pps.pps_multilayer_extension.as_ref();
-                let offsets = ml.and_then(|m| m.ref_loc_offset_for(ref_layer));
-                if ml.is_some_and(|m| {
-                    m.colour_mapping_enabled_flag
-                        && m.colour_mapping_table
-                            .as_ref()
-                            .is_some_and(|t| t.cm_ref_layer_id.contains(&ref_layer))
-                }) {
-                    return Err(SequenceError::Malformed(
-                        "inter-layer colour mapping (H.8.1.4.4) is not supported",
-                    ));
-                }
                 let cur_fmt = LayerFormat {
                     width: geom.width,
                     height: geom.height,
@@ -1151,39 +1572,65 @@ impl SequenceDecoder {
                     bit_depth_luma: sps.bit_depth_luma(),
                     bit_depth_chroma: sps.bit_depth_chroma(),
                 };
-                let il_geom =
-                    IlRefGeometry::derive(cur_fmt, LayerFormat::of(&entry.picture), offsets)
-                        .map_err(|_| {
-                            SequenceError::Malformed("inter-layer reference geometry is invalid")
-                        })?;
-                let slot = if il_geom.is_identity() {
-                    il_marked.push((idx, entry.marking));
-                    self.state.dpb_mut().set_marking(idx, Marking::LongTerm);
-                    idx
-                } else {
-                    let sample_pred = e.layers.sample_prediction_enabled(layer_id, ref_layer);
-                    let motion_pred = e.layers.motion_prediction_enabled(layer_id, ref_layer);
-                    let picture = if sample_pred || !il_geom.equal_picture_size_and_offset() {
-                        resample_picture(&il_geom, &entry.picture)
-                    } else {
-                        entry.picture.clone()
-                    };
-                    let motion = if motion_pred && !il_geom.equal_picture_size_and_offset() {
-                        resample_motion(&il_geom, &entry.motion)
-                    } else {
-                        entry.motion.clone()
-                    };
-                    let temp = DpbEntry {
-                        poc: entry.poc,
-                        layer_id: ref_layer,
-                        marking: Marking::LongTerm,
-                        picture,
-                        motion,
-                    };
-                    let new_idx = self.state.dpb().len();
-                    self.state.dpb_mut().insert(temp);
-                    il_temporary.push(new_idx);
-                    new_idx
+                let il_ctx = IlRefContext {
+                    ref_layer,
+                    cur_fmt,
+                    pps,
+                    sample_pred: e.layers.sample_prediction_enabled(layer_id, ref_layer),
+                    motion_pred: e.layers.motion_prediction_enabled(layer_id, ref_layer),
+                };
+                let found = self
+                    .au
+                    .pictures
+                    .iter()
+                    .find(|(l, _)| *l == ref_layer)
+                    .map(|(_, i)| *i);
+                let slot = match found {
+                    Some(idx) => {
+                        let entry = &self.state.dpb().entries()[idx];
+                        match derive_inter_layer_ref(entry, &il_ctx)? {
+                            None => {
+                                il_marked.push((idx, entry.marking));
+                                self.state.dpb_mut().set_marking(idx, Marking::LongTerm);
+                                idx
+                            }
+                            Some(temp) => {
+                                let new_idx = self.state.dpb().len();
+                                self.state.dpb_mut().insert(temp);
+                                il_temporary.push(new_idx);
+                                new_idx
+                            }
+                        }
+                    }
+                    // F.8.1.8: with an external base layer
+                    // (`vps_base_layer_internal_flag == 0`) the layer-0
+                    // picture of the access unit comes from the
+                    // caller's source once this picture's POC is known
+                    // (F.8.1.9 gives it that POC) — a placeholder slot
+                    // holds its list position until then.
+                    None if ref_layer == 0 && external_base_layer => {
+                        let new_idx = self.state.dpb().len();
+                        self.state.dpb_mut().insert(DpbEntry {
+                            poc: 0,
+                            layer_id: 0,
+                            marking: Marking::LongTerm,
+                            picture: Picture::new(1, 1, 0, 8, 8),
+                            motion: std::sync::Arc::new(MotionField::new(1, 1)),
+                        });
+                        il_temporary.push(new_idx);
+                        let pos = if set0 {
+                            layered.inter_layer0.len()
+                        } else {
+                            layered.inter_layer1.len()
+                        };
+                        external_slot = Some((new_idx, set0, pos, cur_fmt, il_ctx.sample_pred));
+                        new_idx
+                    }
+                    None => {
+                        return Err(SequenceError::Malformed(
+                            "inter-layer reference picture missing from the access unit",
+                        ));
+                    }
                 };
                 if set0 {
                     layered.inter_layer0.push(Some(slot));
@@ -1275,6 +1722,71 @@ impl SequenceDecoder {
             && !(nal_kind.is_rasl() || nal_kind.is_radl() || nal_kind.is_slnr())
             && !indep.header.discardable_flag();
 
+        if let Some((slot, set0, pos, cur_fmt, sample_pred)) = external_slot {
+            // F.8.1.9: the external picture takes this picture's POC.
+            let poc = layered.poc_override.unwrap_or_else(|| {
+                self.state
+                    .poc_state_mut(layer_id)
+                    .derive_f62(
+                        nal_kind.is_idr(),
+                        layered.first_pic_in_layer_decoded,
+                        header_info.poc_lsb,
+                        header_info.max_poc_lsb,
+                        layered.poc_msb_cycle_val,
+                    )
+                    .val
+            });
+            let request = ExternalBaseRequest {
+                au_index: self.au.index,
+                poc,
+                layer_id,
+            };
+            let provided = self
+                .external_base
+                .as_mut()
+                .and_then(|src| (src.0)(&request));
+            let filled = match provided {
+                Some(ext_pic) => {
+                    // F.8.1.8: LayerInitializedFlag[ 0 ] and
+                    // FirstPicInLayerDecodedFlag[ 0 ] become 1.
+                    let st0 = self.layers.entry(0).or_default();
+                    st0.initialized = true;
+                    st0.first_pic_decoded = true;
+                    let (w, h) = ext_pic.picture.plane_dims(Plane::Luma);
+                    let rl = DpbEntry {
+                        poc,
+                        layer_id: 0,
+                        marking: Marking::LongTerm,
+                        motion: std::sync::Arc::new(MotionField::new(w, h)),
+                        picture: ext_pic.picture,
+                    };
+                    let il_ctx = IlRefContext {
+                        ref_layer: 0,
+                        cur_fmt,
+                        pps,
+                        sample_pred,
+                        // F.7.4.3.1.1: direct_dependency_type[ i ][ 0 ]
+                        // is inferred 0 (sample prediction only) with
+                        // an external base layer.
+                        motion_pred: false,
+                    };
+                    let entry = derive_inter_layer_ref(&rl, &il_ctx)?.unwrap_or(rl);
+                    self.state.dpb_mut().entries_mut()[slot] = DpbEntry { poc, ..entry };
+                    true
+                }
+                None => false,
+            };
+            if !filled {
+                // F.8.1.8: not provided — no layer-0 picture is used for
+                // inter-layer prediction in this access unit.
+                let set = if set0 {
+                    &mut layered.inter_layer0
+                } else {
+                    &mut layered.inter_layer1
+                };
+                set[pos] = None;
+            }
+        }
         let ref_state = self
             .state
             .begin_picture_layered(&header_info, &slice_ref, &layered);
@@ -1324,7 +1836,7 @@ impl SequenceDecoder {
             list1: None,
         });
         let entries = self.state.dpb().entries();
-        let col_field = ref_state.col_pic.map(|idx| &entries[idx].motion);
+        let col_field = ref_state.col_pic.map(|idx| &*entries[idx].motion);
         let col_poc = ref_state
             .col_pic
             .map(|idx| entries[idx].poc)
@@ -1361,15 +1873,78 @@ impl SequenceDecoder {
             }
         }
         // ---- §7.3.8 CABAC decode + §8.4/§8.5 reconstruction, CTU by CTU ----
-        let workers = if cfg!(target_arch = "wasm32") { 1 } else { self.threads.max(1) };
-        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer;
+        let workers = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            self.threads.max(1)
+        };
+        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer && !frame_threaded;
         let wavefront_plan = parallel
             .then(|| wavefront::WavefrontPlan::build(segs, sps, pps, &geom))
             .flatten();
         let tile_plan = (parallel && wavefront_plan.is_none())
             .then(|| wavefront::TilePlan::build(segs, sps, pps, &geom))
             .flatten();
-        let (picture, motion) = if wavefront_plan.is_some() || tile_plan.is_some() {
+        let (picture, motion) = if frame_threaded {
+            // The DPB / output stand-ins of this picture; its worker
+            // publishes the rows as they become final.
+            let geometry = Picture::new_band(
+                geom.width as usize,
+                geom.height as usize,
+                geom.chroma_array_type,
+                sps.bit_depth_luma(),
+                sps.bit_depth_chroma(),
+                0,
+                0,
+            );
+            let progress = std::sync::Arc::new(crate::progress::InFlightPicture::new(
+                &geometry,
+                geom.ctb_log2,
+            ));
+            let pending = crate::progress::Pending(progress.clone());
+            let snapshot: Vec<DpbEntry> = entries
+                .iter()
+                .map(|e| DpbEntry {
+                    poc: e.poc,
+                    layer_id: e.layer_id,
+                    marking: e.marking,
+                    picture: e.picture.clone(),
+                    motion: e.motion.clone(),
+                })
+                .collect();
+            let job = frame_threads::PictureJob {
+                segs: segs.to_vec(),
+                sps: sps.clone(),
+                pps: pps.clone(),
+                geom: geom.clone(),
+                recon_params,
+                slice_ctx,
+                lists: lists.clone(),
+                entries: snapshot,
+                col_pic: ref_state.col_pic,
+                across_of_slice,
+                progress: progress.clone(),
+            };
+            let handle = std::thread::Builder::new()
+                .name("oxideav-h265-picture".into())
+                .spawn(move || frame_threads::run(job))
+                .map_err(|_| {
+                    progress.abandon();
+                    SequenceError::Malformed("could not start a picture decode worker")
+                })?;
+            self.inflight.push_back(InFlightJob {
+                pending: pending.clone(),
+                handle,
+            });
+            (
+                geometry.pending_stand_in(pending.clone()),
+                crate::motion::MotionField::pending_stand_in(
+                    geom.width as usize,
+                    geom.height as usize,
+                    pending,
+                ),
+            )
+        } else if wavefront_plan.is_some() || tile_plan.is_some() {
             let inputs = wavefront::WavefrontInputs {
                 segs,
                 sps,
@@ -1427,7 +2002,8 @@ impl SequenceDecoder {
 
         // F.8.1.6: the inter-layer references go back to their own
         // layer's marking; the picture is output only when its layer is
-        // an output layer of the target and is initialized.
+        // an output layer of the target and is initialized (or the
+        // caller asked for the pictures of uninitialized layers).
         for (idx, marking) in il_marked {
             self.state.dpb_mut().set_marking(idx, marking);
         }
@@ -1436,9 +2012,11 @@ impl SequenceDecoder {
         }
         let output = indep.header.pic_output_flag
             && plan.output.contains(&layer_id)
-            && (layer_id == 0 || initialized);
+            && (layer_id == 0 || initialized || self.output_uninitialized_layers);
         let poc = ref_state.poc;
         let view_id = ext.map_or(0, |e| e.layers.view_id_of(layer_id));
+        self.traits
+            .insert((self.cvs_index, layer_id), ShapeTraits::of_sps(sps));
         self.frames.push(DecodedFrame {
             cvs_index: self.cvs_index,
             poc: poc.val,
@@ -1449,6 +2027,7 @@ impl SequenceDecoder {
             view_id,
             au_index: self.au.index,
             pts: pic_pts,
+            no_output_of_prior_pics,
         });
         // A one-picture DPB (`sps_max_dec_pic_buffering_minus1 == 0`:
         // every still, and any intra-only sequence signalling it) must
@@ -1862,6 +2441,7 @@ pub fn decode_annexb_first_picture_tolerant(data: &[u8]) -> Result<Picture, Sequ
 }
 
 /// The per-SPS geometry constants (§7.4.3.2.1 derived variables).
+#[derive(Debug, Clone)]
 struct Geometry {
     width: u32,
     height: u32,
@@ -2117,6 +2697,79 @@ fn build_slice_ref_params(
     }
 }
 
+/// The inputs of one H.8.1.4 inter-layer reference derivation.
+struct IlRefContext<'a> {
+    /// `rLId`.
+    ref_layer: u8,
+    /// The current layer's picture format.
+    cur_fmt: LayerFormat,
+    /// The current picture's PPS (reference layer offsets, colour
+    /// mapping table).
+    pps: &'a PicParameterSet,
+    /// `VpsInterLayerSamplePredictionEnabled` for the pair.
+    sample_pred: bool,
+    /// `VpsInterLayerMotionPredictionEnabled` for the pair.
+    motion_pred: bool,
+}
+
+/// H.8.1.4 — the inter-layer reference picture of the direct reference
+/// layer picture `rl`: `None` when `ilRefPic` is `rlPic` itself (equal
+/// geometry, bit depths and chroma format, no colour mapping), else the
+/// generated picture (colour mapped, resampled, motion field resampled)
+/// as a long-term DPB entry of layer `rLId`.
+fn derive_inter_layer_ref(
+    rl: &DpbEntry,
+    c: &IlRefContext<'_>,
+) -> Result<Option<DpbEntry>, SequenceError> {
+    let ml = c.pps.pps_multilayer_extension.as_ref();
+    let offsets = ml.and_then(|m| m.ref_loc_offset_for(c.ref_layer));
+    // H.8.1.4.1 currColourMappingEnableFlag: the PPS colour mapping
+    // table names this reference layer.
+    let colour_table = ml
+        .filter(|m| m.colour_mapping_enabled_flag)
+        .and_then(|m| m.colour_mapping_table.as_ref())
+        .filter(|t| t.cm_ref_layer_id.contains(&c.ref_layer));
+    // H.8.1.4.4: with colour mapping, the reference samples enter the
+    // resampling at the table's output bit depths.
+    let mapped = match colour_table {
+        Some(t) if c.sample_pred => {
+            if rl.picture.chroma_array_type() == 0 {
+                return Err(SequenceError::Malformed(
+                    "inter-layer colour mapping of a monochrome reference layer",
+                ));
+            }
+            Some(colour_map_picture(&ColourMapping::new(t), &rl.picture))
+        }
+        _ => None,
+    };
+    let rl_fmt = LayerFormat::of(mapped.as_ref().unwrap_or(&rl.picture));
+    let il_geom = IlRefGeometry::derive(c.cur_fmt, rl_fmt, offsets)
+        .map_err(|_| SequenceError::Malformed("inter-layer reference geometry is invalid"))?;
+    if mapped.is_none() && il_geom.is_identity() {
+        return Ok(None);
+    }
+    let src = mapped.as_ref().unwrap_or(&rl.picture);
+    let picture = if il_geom.is_identity() {
+        src.clone()
+    } else if c.sample_pred || !il_geom.equal_picture_size_and_offset() {
+        resample_picture(&il_geom, src)
+    } else {
+        src.clone()
+    };
+    let motion = if c.motion_pred && !il_geom.equal_picture_size_and_offset() {
+        std::sync::Arc::new(resample_motion(&il_geom, &rl.motion))
+    } else {
+        rl.motion.clone()
+    };
+    Ok(Some(DpbEntry {
+        poc: rl.poc,
+        layer_id: c.ref_layer,
+        marking: Marking::LongTerm,
+        picture,
+        motion,
+    }))
+}
+
 fn build_recon_params(
     header: &SliceSegmentHeader,
     sps: &SeqParameterSet,
@@ -2258,7 +2911,7 @@ fn build_inter_slice_context(
             .slice_loop_filter_across_slices_enabled_flag
             .unwrap_or(pps.pps_loop_filter_across_slices_enabled_flag),
         filter_across_tiles: pps.loop_filter_across_tiles_enabled_flag,
-        deblock_enabled: deblock.map_or(true, |d| !d.disabled_flag),
+        deblock_enabled: deblock.is_none_or(|d| !d.disabled_flag),
         beta_offset_div2: deblock.map_or(0, |d| i32::from(d.beta_offset_div2)),
         tc_offset_div2: deblock.map_or(0, |d| i32::from(d.tc_offset_div2)),
         slice_qp_y: recon.slice_qp_y,
@@ -2857,16 +3510,27 @@ mod transform_skip_bounds_tests {
         ))
         .unwrap();
         let sps = SeqParameterSet::parse(
-            &units.iter().find(|n| n.header.nal_unit_type == 33).unwrap().rbsp,
+            &units
+                .iter()
+                .find(|n| n.header.nal_unit_type == 33)
+                .unwrap()
+                .rbsp,
         )
         .unwrap();
         let mut pps = PicParameterSet::parse(
-            &units.iter().find(|n| n.header.nal_unit_type == 34).unwrap().rbsp,
+            &units
+                .iter()
+                .find(|n| n.header.nal_unit_type == 34)
+                .unwrap()
+                .rbsp,
         )
         .unwrap();
         assert!(pps.transform_skip_enabled_flag);
         assert_eq!(
-            pps.pps_range_extension.as_ref().unwrap().log2_max_transform_skip_block_size_minus2,
+            pps.pps_range_extension
+                .as_ref()
+                .unwrap()
+                .log2_max_transform_skip_block_size_minus2,
             6
         );
         let geom = Geometry::derive(&sps, &pps).unwrap();
@@ -2874,13 +3538,29 @@ mod transform_skip_bounds_tests {
         assert_eq!(geom.max_transform_skip_log2, 5);
 
         for value in [u32::MAX - 1, u32::MAX] {
-            pps.pps_range_extension.as_mut().unwrap().log2_max_transform_skip_block_size_minus2 = value;
+            pps.pps_range_extension
+                .as_mut()
+                .unwrap()
+                .log2_max_transform_skip_block_size_minus2 = value;
             assert!(Geometry::derive(&sps, &pps).is_err());
         }
         pps.transform_skip_enabled_flag = false;
-        assert_eq!(Geometry::derive(&sps, &pps).unwrap().max_transform_skip_log2, 2);
+        assert_eq!(
+            Geometry::derive(&sps, &pps)
+                .unwrap()
+                .max_transform_skip_log2,
+            2
+        );
         pps.transform_skip_enabled_flag = true;
-        pps.pps_range_extension.as_mut().unwrap().log2_max_transform_skip_block_size_minus2 = 1;
-        assert_eq!(Geometry::derive(&sps, &pps).unwrap().max_transform_skip_log2, 3);
+        pps.pps_range_extension
+            .as_mut()
+            .unwrap()
+            .log2_max_transform_skip_block_size_minus2 = 1;
+        assert_eq!(
+            Geometry::derive(&sps, &pps)
+                .unwrap()
+                .max_transform_skip_log2,
+            3
+        );
     }
 }

@@ -56,6 +56,19 @@ impl<'a> BitReader<'a> {
         Self { buf, bit_pos: 0 }
     }
 
+    /// The buffer and the bit cursor (the arithmetic decoding engine
+    /// keeps them itself).
+    pub(crate) fn into_parts(self) -> (&'a [u8], usize) {
+        (self.buf, self.bit_pos)
+    }
+
+    /// A reader over `buf` with its cursor at `bit_pos` (at most the
+    /// buffer's bit length).
+    pub(crate) fn from_parts(buf: &'a [u8], bit_pos: usize) -> Self {
+        debug_assert!(bit_pos <= buf.len() * 8, "cursor past the buffer");
+        Self { buf, bit_pos }
+    }
+
     /// Number of bits still available.
     pub fn bits_left(&self) -> usize {
         self.buf
@@ -73,30 +86,6 @@ impl<'a> BitReader<'a> {
         let bit = 7 - (self.bit_pos % 8);
         self.bit_pos += 1;
         Ok((byte >> bit) & 0x01)
-    }
-
-    /// Read `n` bits (`1..=16`) MSB-first for CABAC renormalization
-    /// and bypass decoding, with the same result and errors as [`Self::u`].
-    #[inline(always)]
-    pub(crate) fn short(&mut self, n: u32) -> Result<u32, BitReaderError> {
-        debug_assert!((1..=16).contains(&n));
-        let byte = self.bit_pos / 8;
-        if let Some(bytes) = self.buf.get(byte..byte + 8) {
-            let word = u64::from_be_bytes(bytes.try_into().unwrap());
-            let value = (word >> (64 - (self.bit_pos % 8) as u32 - n)) as u32
-                & ((1 << n) - 1);
-            self.bit_pos += n as usize;
-            Ok(value)
-        } else {
-            self.short_at_end(n)
-        }
-    }
-
-    /// [`Self::short`] within the last byte of the buffer.
-    #[cold]
-    #[inline(never)]
-    fn short_at_end(&mut self, n: u32) -> Result<u32, BitReaderError> {
-        self.u(n as u8)
     }
 
     /// Read `n` bits MSB-first as an unsigned integer (the `u(n)`
@@ -202,6 +191,20 @@ impl<'a> BitReader<'a> {
     /// Current bit position from the start of the buffer.
     pub fn bit_pos(&self) -> usize {
         self.bit_pos
+    }
+
+    /// §7.2 `more_rbsp_data( )`: `true` when syntax data remain before
+    /// the `rbsp_trailing_bits( )` structure — i.e. when the cursor
+    /// sits before the last bit equal to 1 in the buffer (the
+    /// `rbsp_stop_one_bit`). `false` when the buffer is exhausted, when
+    /// the cursor is on the stop bit itself, or when no bit equal to 1
+    /// remains at all.
+    pub fn more_rbsp_data(&self) -> bool {
+        let Some(last) = self.buf.iter().rposition(|&b| b != 0) else {
+            return false;
+        };
+        let stop_bit = last * 8 + 7 - self.buf[last].trailing_zeros() as usize;
+        self.bit_pos < stop_bit
     }
 }
 
@@ -331,5 +334,21 @@ mod tests {
         let buf = [0u8; 8]; // 64 zero bits
         let mut br = BitReader::new(&buf);
         assert_eq!(br.ue(), Err(BitReaderError::ExpGolombOverflow));
+    }
+
+    #[test]
+    fn more_rbsp_data_stops_at_the_last_one_bit() {
+        // 1010_0000 1000_0000 0000_0000: stop bit at position 8.
+        let buf = [0xA0, 0x80, 0x00];
+        let mut br = BitReader::new(&buf);
+        for _ in 0..8 {
+            assert!(br.more_rbsp_data());
+            br.u1().unwrap();
+        }
+        assert!(!br.more_rbsp_data(), "cursor on the stop bit");
+        br.u1().unwrap();
+        assert!(!br.more_rbsp_data());
+        assert!(!BitReader::new(&[]).more_rbsp_data());
+        assert!(!BitReader::new(&[0, 0]).more_rbsp_data());
     }
 }

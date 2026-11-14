@@ -5,18 +5,18 @@
 
 use super::In16;
 use core::arch::aarch64::{
-    int16x4_t, int16x8_t, int32x4_t, uint16x4_t, uint16x8_t, uint8x16_t, uint8x16x4_t, vabsq_s32,
+    int16x4_t, int16x8_t, int32x4_t, uint8x16_t, uint8x16x4_t, uint16x4_t, uint16x8_t, vabsq_s32,
     vaddq_s16, vaddq_s32, vaddq_u16, vbslq_s32, vcgtq_s16, vcltq_s16, vcltq_s32, vcombine_s16,
-    vcombine_u16, vdup_n_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vget_high_u16,
-    vget_low_s16, vget_low_u16, vld1_s16, vld1_u16, vld1q_s16, vld1q_s32, vld1q_u16, vld1q_u8,
-    vmaxq_s16, vmaxq_s32, vmin_u16, vminq_s16, vminq_s32, vmla_n_s16, vmlal_high_n_s16,
-    vmlal_n_s16, vmlaq_n_s16, vmovl_high_s16, vmovl_s16, vmovl_u16, vmovn_s32, vmovn_u32,
-    vmul_n_s16, vmull_high_n_s16, vmull_n_s16, vmulq_n_s16, vmulq_n_s32, vorrq_u16, vqmovun_s32,
-    vqtbl1q_u8, vqtbl4q_u8, vreinterpretq_s16_u16,
-    vreinterpretq_s16_u8, vreinterpretq_s32_u32, vreinterpretq_u16_s16, vreinterpretq_u16_u32,
-    vreinterpretq_u32_s32, vreinterpretq_u32_u16, vreinterpretq_u8_u16, vshlq_n_u16, vshlq_s32,
-    vshlq_u16, vshrq_n_s32, vst1_s16, vst1_u16, vst1q_s16, vst1q_s32, vst1q_u16, vsubq_s16,
-    vsubq_s32, vtrn1q_u16, vtrn1q_u32, vtrn2q_u16, vtrn2q_u32,
+    vcombine_u16, vdup_n_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u16, vget_high_u16, vget_low_s16,
+    vget_low_u16, vld1_s16, vld1_u16, vld1q_s16, vld1q_s32, vld1q_u8, vld1q_u16, vmaxq_s16,
+    vmaxq_s32, vmin_u16, vminq_s16, vminq_s32, vmla_n_s16, vmlal_high_n_s16, vmlal_n_s16,
+    vmlaq_n_s16, vmovl_high_s16, vmovl_s16, vmovl_u16, vmovn_s32, vmovn_u32, vmul_n_s16,
+    vmull_high_n_s16, vmull_n_s16, vmulq_n_s16, vmulq_n_s32, vorrq_u16, vqmovun_s32, vqtbl1q_u8,
+    vqtbl4q_u8, vreinterpretq_s16_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+    vreinterpretq_u8_u16, vreinterpretq_u16_s16, vreinterpretq_u16_u32, vreinterpretq_u32_s32,
+    vreinterpretq_u32_u16, vshlq_n_u16, vshlq_s32, vshlq_u16, vshrq_n_s32, vst1_s16, vst1_u16,
+    vst1q_s16, vst1q_s32, vst1q_u16, vsubq_s16, vsubq_s32, vtrn1q_u16, vtrn1q_u32, vtrn2q_u16,
+    vtrn2q_u32,
 };
 
 /// Storing [`filter16`] results into `i16` (truncated) or `i32` lanes.
@@ -111,7 +111,7 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
     const {
         assert!(core::mem::size_of::<S>() == 2 && core::mem::align_of::<S>() == 2);
     }
-    if w == 0 || w % 4 != 0 || dst.len() % w != 0 || TAPS == 0 {
+    if w == 0 || !w.is_multiple_of(4) || !dst.len().is_multiple_of(w) || TAPS == 0 {
         return false;
     }
     let h = dst.len() / w;
@@ -128,7 +128,7 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
                 .and_then(|taps| rows.checked_add(taps))
         })
         .and_then(|base| base.checked_add(w - 1));
-    if last.map_or(true, |last| last >= src.len()) {
+    if last.is_none_or(|last| last >= src.len()) {
         return false;
     }
     // `S` is `u16` or `i16`: two-byte lanes read as `i16`.
@@ -136,7 +136,8 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
     let dst = dst.as_mut_ptr();
     // SAFETY: NEON is part of the AArch64 baseline; no memory is touched.
     let shift = unsafe { vdupq_n_s32(-(shift as i32)) };
-    let bi8 = TAPS == 8 && k[0] == 0 && k[1] == 0 && k[2] == 0 && k[5] == 0 && k[6] == 0 && k[7] == 0;
+    let bi8 =
+        TAPS == 8 && k[0] == 0 && k[1] == 0 && k[2] == 0 && k[5] == 0 && k[6] == 0 && k[7] == 0;
     for y in 0..h {
         let row = y * src_stride;
         let out = y * w;
@@ -151,8 +152,8 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
                         vmlaq_n_s16(vmulq_n_s16(v3, k[3]), v4, k[4])
                     } else {
                         let mut a = vmulq_n_s16(vld1q_s16(base), k[0]);
-                        for t in 1..TAPS {
-                            a = vmlaq_n_s16(a, vld1q_s16(base.add(t * step)), k[t]);
+                        for (t, &c) in k.iter().enumerate().skip(1) {
+                            a = vmlaq_n_s16(a, vld1q_s16(base.add(t * step)), c);
                         }
                         a
                     };
@@ -160,15 +161,15 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
                 } else if bi8 {
                     let v3 = vld1q_s16(base.add(3 * step));
                     let v4 = vld1q_s16(base.add(4 * step));
-                    let lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(v3), k[3]), vget_low_s16(v4), k[4]);
+                    let lo =
+                        vmlal_n_s16(vmull_n_s16(vget_low_s16(v3), k[3]), vget_low_s16(v4), k[4]);
                     let hi = vmlal_high_n_s16(vmull_high_n_s16(v3, k[3]), v4, k[4]);
                     D::put8(dst.add(out + x), vshlq_s32(lo, shift), vshlq_s32(hi, shift));
                 } else {
                     let v0 = vld1q_s16(base);
                     let mut lo = vmull_n_s16(vget_low_s16(v0), k[0]);
                     let mut hi = vmull_high_n_s16(v0, k[0]);
-                    for t in 1..TAPS {
-                        let c = k[t];
+                    for (t, &c) in k.iter().enumerate().skip(1) {
                         let v = vld1q_s16(base.add(t * step));
                         lo = vmlal_n_s16(lo, vget_low_s16(v), c);
                         hi = vmlal_high_n_s16(hi, v, c);
@@ -183,14 +184,14 @@ pub(super) fn filter16<S: In16, D: NeonOut, const TAPS: usize>(
                 let base = src.add(row + x);
                 if acc16 {
                     let mut acc = vmul_n_s16(vld1_s16(base), k[0]);
-                    for t in 1..TAPS {
-                        acc = vmla_n_s16(acc, vld1_s16(base.add(t * step)), k[t]);
+                    for (t, &c) in k.iter().enumerate().skip(1) {
+                        acc = vmla_n_s16(acc, vld1_s16(base.add(t * step)), c);
                     }
                     D::put4_16(dst.add(out + x), acc);
                 } else {
                     let mut acc = vmull_n_s16(vld1_s16(base), k[0]);
-                    for t in 1..TAPS {
-                        acc = vmlal_n_s16(acc, vld1_s16(base.add(t * step)), k[t]);
+                    for (t, &c) in k.iter().enumerate().skip(1) {
+                        acc = vmlal_n_s16(acc, vld1_s16(base.add(t * step)), c);
                     }
                     D::put4(dst.add(out + x), vshlq_s32(acc, shift));
                 }

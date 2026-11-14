@@ -22,10 +22,10 @@
 //! clones carry it.
 
 use crate::binarization::{
-    decode_cu_chroma_qp_offset, decode_cu_qp_delta, decode_eg_k, palette_run_prefix_ctx_inc,
-    palette_run_prefix_tr_cmax, read_truncated_rice_prefix, CuChromaQpOffset, CuQpDelta,
+    CuChromaQpOffset, CuQpDelta, decode_cu_chroma_qp_offset, decode_cu_qp_delta, decode_eg_k,
+    palette_run_prefix_ctx_inc, palette_run_prefix_tr_cmax, read_truncated_rice_prefix,
 };
-use crate::cabac::{CabacEngine, CabacError};
+use crate::cabac::{CabacEngine, CabacError, RangedElement};
 use crate::ctx_init::SliceContexts;
 use crate::scan::traverse;
 
@@ -55,9 +55,9 @@ impl PalettePredictor {
     pub fn from_initializers(initializers: &[Vec<u32>], num_comps: usize) -> Self {
         let mut p = Self::default();
         let size = initializers.first().map_or(0, Vec::len);
-        for c in 0..num_comps.min(3) {
+        for (c, entries) in p.entries.iter_mut().enumerate().take(num_comps.min(3)) {
             let row = initializers.get(c).map_or(&[][..], Vec::as_slice);
-            p.entries[c] = (0..size)
+            *entries = (0..size)
                 .map(|i| row.get(i).copied().unwrap_or(0).min(u32::from(u16::MAX)) as u16)
                 .collect();
         }
@@ -200,7 +200,9 @@ fn decode_num_palette_indices_minus1(
         // area, so a sum past `u32` is a corrupt stream.
         c_max
             .checked_add(decode_eg_k(engine, k + 1)?)
-            .ok_or(CabacError::ValueOutOfRange("num_palette_indices_minus1"))
+            .ok_or(CabacError::ValueOutOfRange(
+                RangedElement::NumPaletteIndicesMinus1,
+            ))
     }
 }
 

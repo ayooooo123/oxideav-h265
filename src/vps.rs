@@ -95,6 +95,7 @@ pub const HEVC_VPS_MAX_NUM_LAYER_SETS: usize = 1024;
 
 /// Errors that can arise while parsing a VPS RBSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VpsError {
     /// The RBSP ran out of bits before the VPS was fully parsed.
     Truncated,
@@ -629,11 +630,18 @@ impl HevcVps {
         // F vps_extension( ) in full, then vps_extension2_flag — whose
         // vps_extension_data_flag run plus rbsp_trailing_bits() are
         // surfaced as the opaque tail.
-        let vps_extension_flag = br.u1()? != 0;
+        //
+        // A VPS whose RBSP holds nothing but rbsp_trailing_bits( ) (or
+        // nothing at all) at this position carries no
+        // vps_extension_flag: §7.2 more_rbsp_data( ) is FALSE there, so
+        // the bit under the cursor is the rbsp_stop_one_bit, not a
+        // flag. Such a VPS states everything the base-layer decoding
+        // process reads; the flag is taken as 0 (no vps_extension( )).
+        let vps_extension_flag = br.more_rbsp_data() && br.u1()? != 0;
         let mut extension = None;
         let mut vps_extension2_flag = false;
         if vps_extension_flag {
-            while br.bit_pos() % 8 != 0 {
+            while !br.bit_pos().is_multiple_of(8) {
                 br.u1()?;
             }
             let rows: Vec<Vec<bool>> = layer_id_included_flag
@@ -856,14 +864,14 @@ mod tests {
         push("1"); // ue=0 (max_dec_pic_buffering_minus1[1])
         push("1"); // ue=0 (max_num_reorder_pics[1])
         push("1"); // ue=0 (max_latency_increase_plus1[1])
-                   // VPS tail (round 12 — fully parsed):
+        // VPS tail (round 12 — fully parsed):
         push("000000"); // vps_max_layer_id = 0 (single layer)
         push("1"); // vps_num_layer_sets_minus1 ue=0 (just layer set 0)
         push("0"); // vps_timing_info_present_flag = 0
         push("0"); // vps_extension_flag = 0
 
         // Pad with zeros to next byte boundary and pack.
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -885,13 +893,10 @@ mod tests {
         assert!(vps.ptl.sub_layer_level_present[0]);
         assert_eq!(vps.ptl.sub_layer_level_idc[0], 30);
         assert!(vps.sub_layer_ordering_info_present_flag);
-        for i in 0..=1 {
-            assert_eq!(
-                vps.sub_layer_ordering_info[i].max_dec_pic_buffering_minus1,
-                0
-            );
-            assert_eq!(vps.sub_layer_ordering_info[i].max_num_reorder_pics, 0);
-            assert_eq!(vps.sub_layer_ordering_info[i].max_latency_increase_plus1, 0);
+        for info in &vps.sub_layer_ordering_info[..=1] {
+            assert_eq!(info.max_dec_pic_buffering_minus1, 0);
+            assert_eq!(info.max_num_reorder_pics, 0);
+            assert_eq!(info.max_latency_increase_plus1, 0);
         }
         // Tail decoded as expected.
         assert_eq!(vps.max_layer_id, 0);
@@ -934,17 +939,17 @@ mod tests {
         push("00"); // sub_layer present flags both 0
         push(&"0".repeat(14));
         push("0"); // sub_layer_ordering_info_present_flag = 0
-                   // Only the i=1 triple is read; we want the [1] DPB = 2 (codeNum 2 = '011').
+        // Only the i=1 triple is read; we want the [1] DPB = 2 (codeNum 2 = '011').
         push("011"); // max_dec_pic_buffering_minus1[1] = 2
         push("1"); // max_num_reorder_pics[1] = 0
         push("1"); // max_latency_increase_plus1[1] = 0
-                   // VPS tail (round 12 — fully parsed):
+        // VPS tail (round 12 — fully parsed):
         push("000000"); // vps_max_layer_id = 0
         push("1"); // vps_num_layer_sets_minus1 ue=0
         push("0"); // vps_timing_info_present_flag = 0
         push("0"); // vps_extension_flag = 0
 
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -1005,13 +1010,13 @@ mod tests {
         push("1"); // ue=0 (max_dec_pic_buffering_minus1[0])
         push("1"); // ue=0 (max_num_reorder_pics[0])
         push("1"); // ue=0 (max_latency_increase_plus1[0])
-                   // Tail:
+        // Tail:
         push("000001"); // vps_max_layer_id = 1 (so row width 2)
         push("010"); // vps_num_layer_sets_minus1 ue=1 (one signalled row)
-                     // layer_id_included_flag[1][0..=1]: pick 1, 0
+        // layer_id_included_flag[1][0..=1]: pick 1, 0
         push("10");
         push("1"); // vps_timing_info_present_flag = 1
-                   // num_units_in_tick = 1001 (NTSC-ish denominator)
+        // num_units_in_tick = 1001 (NTSC-ish denominator)
         for i in (0..32).rev() {
             let b = (1001u32 >> i) & 1;
             push(if b == 1 { "1" } else { "0" });
@@ -1026,7 +1031,7 @@ mod tests {
         push("1"); // num_hrd_parameters ue=0 (no HRDs — keeps tail parseable)
         push("0"); // vps_extension_flag = 0
 
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -1100,22 +1105,22 @@ mod tests {
         }
         push("0"); // poc_proportional_to_timing_flag = 0
         push("010"); // num_hrd_parameters ue=1
-                     // HRD entry i=0:
+        // HRD entry i=0:
         push("1"); // hrd_layer_set_idx ue=0
-                   // cprms_present_flag not signalled (i == 0); inferred 1
-                   // hrd_parameters( 1, 0 ):
+        // cprms_present_flag not signalled (i == 0); inferred 1
+        // hrd_parameters( 1, 0 ):
         push("0"); // nal_hrd_parameters_present_flag
         push("0"); // vcl_hrd_parameters_present_flag
-                   // (nal | vcl) = 0 → no common-info inner block
-                   // sub-layer i=0:
+        // (nal | vcl) = 0 → no common-info inner block
+        // sub-layer i=0:
         push("1"); // fixed_pic_rate_general_flag = 1 → within_cvs inferred 1
         push("1"); // elemental_duration_in_tc_minus1 ue=0
-                   // low_delay not signalled, inferred 0
+        // low_delay not signalled, inferred 0
         push("1"); // cpb_cnt_minus1 ue=0
-                   // no NAL/VCL HRD bodies (gates = 0)
+        // no NAL/VCL HRD bodies (gates = 0)
         push("0"); // vps_extension_flag = 0
 
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -1188,7 +1193,7 @@ mod tests {
         push(&"0".repeat(32)); // num_units_in_tick = 0  → invalid
         push(&"0".repeat(32)); // time_scale (unread)
 
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -1245,7 +1250,7 @@ mod tests {
         push("1");
         push("000000"); // max_layer_id = 0
         push("011"); // vps_num_layer_sets_minus1 ue=2 → 3 layer sets, room for 3 HRDs
-                     // layer_id_included_flag[1..=2][0..=0]: two rows of one bit each
+        // layer_id_included_flag[1..=2][0..=0]: two rows of one bit each
         push("1");
         push("1");
         push("1"); // timing_info_present_flag = 1
@@ -1262,11 +1267,11 @@ mod tests {
 
         // HRD entry i=0: hrd_layer_set_idx=0, cprms inferred 1.
         push("1"); // hrd_layer_set_idx ue=0
-                   // hrd_parameters( 1, 0 ):
+        // hrd_parameters( 1, 0 ):
         push("1"); // nal_hrd_parameters_present_flag = 1
         push("0"); // vcl
         push("0"); // sub_pic_hrd_params_present_flag = 0
-                   // bit_rate_scale / cpb_size_scale u(4) each
+        // bit_rate_scale / cpb_size_scale u(4) each
         push("0000");
         push("0000");
         // initial / au / dpb_output u(5) each
@@ -1276,7 +1281,7 @@ mod tests {
         // sub-layer i=0:
         push("1"); // fixed_pic_rate_general = 1
         push("1"); // elemental_duration_in_tc_minus1 ue=0
-                   // cpb_cnt_minus1 ue=0
+        // cpb_cnt_minus1 ue=0
         push("1");
         // NAL HRD body: CpbCnt = 1
         push("1"); // bit_rate_value_minus1 ue=0
@@ -1286,12 +1291,12 @@ mod tests {
         // HRD entry i=1: hrd_layer_set_idx ue=1 ("010"), cprms_present_flag = 0
         push("010"); // hrd_layer_set_idx = 1
         push("0"); // cprms_present_flag[1] = 0 → inherit entry 0's common info
-                   // hrd_parameters( 0, 0 ): no common info read; gates
-                   // inherited (nal = true).
-                   // sub-layer i=0:
+        // hrd_parameters( 0, 0 ): no common info read; gates
+        // inherited (nal = true).
+        // sub-layer i=0:
         push("1"); // fixed_pic_rate_general = 1
         push("1"); // elemental_duration_in_tc_minus1 ue=0
-                   // cpb_cnt_minus1 ue=0
+        // cpb_cnt_minus1 ue=0
         push("1");
         push("1"); // bit_rate_value_minus1 ue=0
         push("1"); // cpb_size_value_minus1 ue=0
@@ -1299,7 +1304,7 @@ mod tests {
 
         push("0"); // vps_extension_flag = 0
 
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(0);
         }
         let mut bytes = Vec::with_capacity(bits.len() / 8);
@@ -1331,5 +1336,85 @@ mod tests {
             .expect("nal inherited via cprms");
         assert_eq!(nal.cpb.len(), 1);
         assert!(!nal.cpb[0].cbr_flag);
+    }
+
+    /// A minimal single-layer VPS up to and including
+    /// `vps_timing_info_present_flag` — 144 bits, so the position of
+    /// `vps_extension_flag` is a byte boundary.
+    fn vps_bits_before_extension_flag() -> String {
+        let mut s = String::new();
+        s += "0000"; // vps_video_parameter_set_id
+        s += "11"; // vps_base_layer_internal / available
+        s += "000000"; // vps_max_layers_minus1
+        s += "000"; // vps_max_sub_layers_minus1
+        s += "1"; // vps_temporal_id_nesting_flag
+        s += "1111111111111111"; // vps_reserved_0xffff_16bits
+        s += "00"; // general_profile_space
+        s += "0"; // general_tier_flag
+        s += "00001"; // general_profile_idc
+        s += &"0".repeat(32); // compatibility flags
+        s += "1000"; // source flags
+        s += &"0".repeat(43);
+        s += "0";
+        s += "00011110"; // general_level_idc
+        s += "1"; // vps_sub_layer_ordering_info_present_flag
+        s += "00100"; // vps_max_dec_pic_buffering_minus1 = 3
+        s += "1"; // vps_max_num_reorder_pics = 0
+        s += "1"; // vps_max_latency_increase_plus1 = 0
+        s += "000000"; // vps_max_layer_id
+        s += "1"; // vps_num_layer_sets_minus1 = 0
+        s += "0"; // vps_timing_info_present_flag
+        assert_eq!(s.len(), 144);
+        s
+    }
+
+    fn pack(bits: &str) -> Vec<u8> {
+        let mut padded = bits.to_string();
+        while !padded.len().is_multiple_of(8) {
+            padded.push('0');
+        }
+        padded
+            .as_bytes()
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |b, &ch| (b << 1) | (ch - b'0')))
+            .collect()
+    }
+
+    /// §7.2 `more_rbsp_data( )` is FALSE at the position of
+    /// `vps_extension_flag` when the RBSP is exhausted there or holds
+    /// only `rbsp_trailing_bits( )`: no flag is read and it is taken
+    /// as 0. A coded flag (0 or 1) ahead of the stop bit still reads.
+    #[test]
+    fn vps_ending_before_extension_flag_is_accepted() {
+        let prefix = vps_bits_before_extension_flag();
+        let full = HevcVps::parse(&pack(&(prefix.clone() + "01"))).expect("coded flag");
+        assert!(!full.vps_extension_flag);
+
+        let exhausted = HevcVps::parse(&pack(&prefix)).expect("RBSP exhausted at the flag");
+        assert_eq!(exhausted, full);
+
+        let stop_only = HevcVps::parse(&pack(&(prefix.clone() + "1"))).expect("stop bit only");
+        assert_eq!(stop_only, full);
+
+        // Trailing zero bytes after the stop bit change nothing.
+        let mut padded = pack(&(prefix.clone() + "1"));
+        padded.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            HevcVps::parse(&padded).expect("stop bit + zero bytes"),
+            full
+        );
+
+        // A coded flag of 1 with more data behind it is still an
+        // extension (here a cut one: refused, not mistaken for a tail).
+        assert!(HevcVps::parse(&pack(&(prefix + "1" + "1111111" + "0001"))).is_err());
+    }
+
+    /// A VPS cut anywhere before the extension gate is still refused.
+    #[test]
+    fn vps_cut_inside_the_body_is_refused() {
+        let bytes = pack(&vps_bits_before_extension_flag());
+        for len in 0..bytes.len() {
+            assert!(HevcVps::parse(&bytes[..len]).is_err(), "len {len}");
+        }
     }
 }

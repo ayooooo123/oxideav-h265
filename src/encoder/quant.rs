@@ -36,18 +36,18 @@
 use std::sync::OnceLock;
 
 use crate::binarization::{
-    coded_sub_block_flag_ctx_inc_with_edge, coeff_abs_level_greater2_flag_ctx_inc,
+    Greater1State, coded_sub_block_flag_ctx_inc_with_edge, coeff_abs_level_greater2_flag_ctx_inc,
     coeff_abs_level_remaining_c_max_eq_9_26, coeff_abs_level_remaining_c_rice_param_eq_9_24,
     last_sig_coeff_position, last_sig_coeff_prefix_cmax, last_sig_coeff_prefix_ctx_inc,
     last_sig_coeff_prefix_ctx_offset_shift, last_sig_coeff_suffix_n_bits,
     sig_coeff_flag_ctx_inc_from_sig_ctx, sig_coeff_flag_sig_ctx_dc, sig_coeff_flag_sig_ctx_general,
-    sig_coeff_flag_sig_ctx_log2_2, Greater1State,
+    sig_coeff_flag_sig_ctx_log2_2,
 };
 use crate::cabac::{ContextModel, RANGE_TAB_LPS};
 use crate::encoder::bitwriter::BitWriter;
 use crate::residual::ResidualContexts;
-use crate::scaling_list::{ScalingFactorMatrix, ScalingListData, NUM_MATRIX_IDS, NUM_SIZE_IDS};
-use crate::scan::{scan_order, ScanIdx};
+use crate::scaling_list::{NUM_MATRIX_IDS, NUM_SIZE_IDS, ScalingFactorMatrix, ScalingListData};
+use crate::scan::{ScanIdx, scan_table};
 use crate::transform::LEVEL_SCALE;
 
 /// Cost of one bypass bin (1/256-bit units).
@@ -175,11 +175,11 @@ pub fn scaling_lists_for(mode: u8) -> Option<(ScalingListData, bool)> {
 /// up-right-diagonal-ordered list (each delta the −128..=127
 /// representative of `coef − nextCoef` mod 256).
 pub fn write_scaling_list_data(w: &mut BitWriter, data: &ScalingListData) {
-    for size_id in 0..NUM_SIZE_IDS {
+    for (size_id, size_lists) in data.lists.iter().enumerate().take(NUM_SIZE_IDS) {
         let step = if size_id == 3 { 3 } else { 1 };
         let mut matrix_id = 0usize;
         while matrix_id < NUM_MATRIX_IDS {
-            let list = &data.lists[size_id][matrix_id];
+            let list = &size_lists[matrix_id];
             w.put_bit(1); // scaling_list_pred_mode_flag
             let coef_num = 64.min(1usize << (4 + (size_id << 1)));
             let mut next_coef: i32 = 8;
@@ -295,6 +295,24 @@ fn deadzone_level(q: u64, qbits: u32) -> u64 {
 #[must_use]
 pub fn quantize_tb(coef: &[i32], req: &TbQuant<'_>) -> Vec<i32> {
     let qbits = q_bits(req.log2, req.qp, req.bit_depth);
+    if req.model.is_none() && !req.sign_hiding {
+        // The deadzone quantizer alone needs neither the scaled
+        // magnitudes nor the per-position scales afterwards.
+        let level = |c: i32, scale: u64| -> i32 {
+            deadzone_level(u64::from(c.unsigned_abs()) * scale, qbits) as i32 * c.signum()
+        };
+        return match req.scaling {
+            None => {
+                let scale = quant_scale(req.qp % 6);
+                coef.iter().map(|&c| level(c, scale)).collect()
+            }
+            Some(sf) => coef
+                .iter()
+                .zip(&sf.coef)
+                .map(|(&c, &m)| level(c, quant_scale_m(req.qp % 6, m)))
+                .collect(),
+        };
+    }
     let scales = scales_of(req, coef.len());
     let q: Vec<u64> = coef
         .iter()
@@ -323,11 +341,7 @@ pub fn quantize_tb(coef: &[i32], req: &TbQuant<'_>) -> Vec<i32> {
 /// shift.
 fn lambda_coef(lambda: u64, log2: u32, bit_depth: u8) -> u64 {
     let e = 2 * (15 - i32::from(bit_depth) - log2 as i32);
-    if e >= 0 {
-        lambda << e
-    } else {
-        lambda >> (-e)
-    }
+    if e >= 0 { lambda << e } else { lambda >> (-e) }
 }
 
 /// One coefficient's RDOQ bookkeeping.
@@ -365,8 +379,8 @@ fn rdoq_levels(
     let scan_idx_num = u32::from(req.scan.index());
     let lam = lambda_coef(req.lambda, log2, req.bit_depth);
     let ctxs = &model.contexts;
-    let pos_scan = scan_order(2, req.scan).expect("4x4 scan");
-    let sub_scan = scan_order((log2 - 2) as u8, req.scan).expect("sub-block scan");
+    let pos_scan = scan_table(2, req.scan).expect("4x4 scan");
+    let sub_scan = scan_table((log2 - 2) as u8, req.scan).expect("sub-block scan");
     let num_sb_1d = 1usize << (log2 - 2);
     let n_sb = num_sb_1d * num_sb_1d;
     let half = 1u64 << (qbits - 1);
@@ -684,8 +698,8 @@ fn apply_sign_hiding(
     let log2 = req.log2;
     let size = 1usize << log2;
     let lam = lambda_coef(req.lambda, log2, req.bit_depth);
-    let pos_scan = scan_order(2, req.scan).expect("4x4 scan");
-    let sub_scan = scan_order((log2 - 2) as u8, req.scan).expect("sub-block scan");
+    let pos_scan = scan_table(2, req.scan).expect("4x4 scan");
+    let sub_scan = scan_table((log2 - 2) as u8, req.scan).expect("sub-block scan");
     let num_sb_1d = 1usize << (log2 - 2);
     let n_sb = num_sb_1d * num_sb_1d;
 
@@ -763,7 +777,7 @@ fn apply_sign_hiding(
                 levels[idx] = candidate;
                 let ok = consistent(levels, sb_i);
                 levels[idx] = old;
-                if ok && best.map_or(true, |(c, _, _)| cost < c) {
+                if ok && best.is_none_or(|(c, _, _)| cost < c) {
                     best = Some((cost, idx, candidate));
                 }
             }
@@ -783,7 +797,7 @@ mod tests {
     use crate::encoder::bitwriter::BitWriter;
     use crate::encoder::cabac::CabacEncoder;
     use crate::encoder::residual::encode_residual_coding;
-    use crate::residual::{decode_residual_coding, ResidualCodingParams};
+    use crate::residual::{ResidualCodingParams, decode_residual_coding};
 
     #[test]
     fn fixed_log2_matches_known_points() {
@@ -836,7 +850,7 @@ mod tests {
         let mut engine = CabacEngine::new(BitReader::new(&bytes)).expect("init");
         let mut dec_ctx = ResidualContexts::init(0, 26);
         let block = decode_residual_coding(&mut engine, &mut dec_ctx, p).expect("decode");
-        assert_eq!(block.levels, levels);
+        assert_eq!(block.levels.as_slice(), levels);
     }
 
     fn synthetic_coefs(log2: u32, seed: u32, amp: i32) -> Vec<i32> {

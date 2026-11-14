@@ -27,7 +27,7 @@
 
 use crate::binarization::PartMode;
 use crate::motion::MotionField;
-use crate::picture::{sub_wh_c, Picture, Plane};
+use crate::picture::{Picture, Plane, sub_wh_c};
 
 /// §8.7.2.1 — the edge orientation being filtered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,9 @@ struct TbBoundaryCtx<'a> {
     filter_edge_flag: bool,
     edge_type: EdgeType,
     n_cbs: usize,
+    /// Grid granularity in luma samples (1, or 4 for the compact grids
+    /// of [`DeblockEdgeMap::add_cu`] — every edge lies on the 4×4 grid).
+    g: usize,
     edge_flags: &'a mut [bool],
     tb_edge: &'a mut [bool],
 }
@@ -133,22 +136,23 @@ fn transform_block_boundary(
     // Leaf: mark the leading edge of this transform block. EDGE_VER marks
     // the column xB0 for k = 0..size; EDGE_HOR marks the row yB0.
     let size = 1usize << log2_trafo_size;
-    let n_cbs = ctx.n_cbs;
+    let g = ctx.g;
+    let n = ctx.n_cbs / g;
     match ctx.edge_type {
         EdgeType::Vertical => {
             // edgeFlags[xB0][yB0+k]: filterEdgeFlag at the CB boundary
             // (xB0 == 0), else 1.
             let val = if xb0 == 0 { ctx.filter_edge_flag } else { true };
-            for k in 0..size {
-                let idx = (yb0 + k) * n_cbs + xb0;
+            for k in (0..size).step_by(g) {
+                let idx = (yb0 + k) / g * n + xb0 / g;
                 ctx.edge_flags[idx] = val;
                 ctx.tb_edge[idx] = val;
             }
         }
         EdgeType::Horizontal => {
             let val = if yb0 == 0 { ctx.filter_edge_flag } else { true };
-            for k in 0..size {
-                let idx = yb0 * n_cbs + (xb0 + k);
+            for k in (0..size).step_by(g) {
+                let idx = yb0 / g * n + (xb0 + k) / g;
                 ctx.edge_flags[idx] = val;
                 ctx.tb_edge[idx] = val;
             }
@@ -165,6 +169,7 @@ fn prediction_block_boundary(
     log2_cb_size: u32,
     edge_type: EdgeType,
     n_cbs: usize,
+    g: usize,
     edge_flags: &mut [bool],
 ) {
     // The internal partition column (EDGE_VER) / row (EDGE_HOR), if any.
@@ -180,10 +185,11 @@ fn prediction_block_boundary(
         _ => None,
     };
     if let Some(p) = pos {
-        for k in 0..n_cbs {
+        let n = n_cbs / g;
+        for k in 0..n {
             let idx = match edge_type {
-                EdgeType::Vertical => k * n_cbs + p,
-                EdgeType::Horizontal => p * n_cbs + k,
+                EdgeType::Vertical => k * n + p / g,
+                EdgeType::Horizontal => p / g * n + k,
             };
             edge_flags[idx] = true;
         }
@@ -254,22 +260,49 @@ pub fn derive_edge_flags(
     let n_cbs = 1usize << log2_cb_size;
     let mut edge_flags = vec![false; n_cbs * n_cbs];
     let mut tb_edge = vec![false; n_cbs * n_cbs];
-    {
-        let mut ctx = TbBoundaryCtx {
-            filter_edge_flag,
-            edge_type,
-            n_cbs,
-            edge_flags: &mut edge_flags,
-            tb_edge: &mut tb_edge,
-        };
-        transform_block_boundary(transform_split, 0, 0, log2_cb_size, &mut ctx);
-    }
-    prediction_block_boundary(part_mode, log2_cb_size, edge_type, n_cbs, &mut edge_flags);
+    edge_flags_into(
+        transform_split,
+        part_mode,
+        log2_cb_size,
+        edge_type,
+        filter_edge_flag,
+        1,
+        &mut edge_flags,
+        &mut tb_edge,
+    );
     EdgeFlags {
         n_cbs,
         edge_flags,
         tb_edge,
     }
+}
+
+/// [`derive_edge_flags`] into caller grids of granularity `g` luma
+/// samples (`(nCbS / g)²` each, all `false` on entry; `g` 1 or 4).
+#[allow(clippy::too_many_arguments)]
+fn edge_flags_into(
+    transform_split: &TransformSplit,
+    part_mode: PartMode,
+    log2_cb_size: u32,
+    edge_type: EdgeType,
+    filter_edge_flag: bool,
+    g: usize,
+    edge_flags: &mut [bool],
+    tb_edge: &mut [bool],
+) {
+    let n_cbs = 1usize << log2_cb_size;
+    {
+        let mut ctx = TbBoundaryCtx {
+            filter_edge_flag,
+            edge_type,
+            n_cbs,
+            g,
+            edge_flags,
+            tb_edge,
+        };
+        transform_block_boundary(transform_split, 0, 0, log2_cb_size, &mut ctx);
+    }
+    prediction_block_boundary(part_mode, log2_cb_size, edge_type, n_cbs, g, edge_flags);
 }
 
 /// The §8.7.2.4 boundary filtering strength for one CU's edges, a
@@ -406,6 +439,37 @@ pub fn derive_boundary_strength(
     assert_eq!(edge_flags.len(), n_cbs * n_cbs, "edge_flags is nCbS^2");
     assert_eq!(tb_edge.len(), n_cbs * n_cbs, "tb_edge is nCbS^2");
     let mut bs = vec![0u8; n_cbs * n_cbs];
+    boundary_strength_into(
+        field,
+        x_cb,
+        y_cb,
+        log2_cb_size,
+        edge_type,
+        1,
+        edge_flags,
+        tb_edge,
+        &mut bs,
+    );
+    BoundaryStrength { n_cbs, bs }
+}
+
+/// [`derive_boundary_strength`] into a caller grid of granularity `g`
+/// (`(nCbS / g)²`, zero on entry; only the sampled edge positions are
+/// written), reading [`edge_flags_into`] grids of the same granularity.
+#[allow(clippy::too_many_arguments)]
+fn boundary_strength_into(
+    field: &MotionField,
+    x_cb: usize,
+    y_cb: usize,
+    log2_cb_size: u32,
+    edge_type: EdgeType,
+    g: usize,
+    edge_flags: &[bool],
+    tb_edge: &[bool],
+    bs: &mut [u8],
+) {
+    let n_cbs = 1usize << log2_cb_size;
+    let n = n_cbs / g;
 
     // §8.7.2.4 sampling grid: EDGE_VER strides 8 in x, 4 in y; EDGE_HOR
     // strides 4 in x, 8 in y.
@@ -418,7 +482,7 @@ pub fn derive_boundary_strength(
     while y_dj < n_cbs {
         let mut x_di = 0;
         while x_di < n_cbs {
-            let idx = y_dj * n_cbs + x_di;
+            let idx = y_dj / g * n + x_di / g;
             if edge_flags[idx] {
                 // p0 / q0 sample positions (§8.7.2.4).
                 let (px, py, qx, qy) = match edge_type {
@@ -446,8 +510,6 @@ pub fn derive_boundary_strength(
         }
         y_dj += step_y;
     }
-
-    BoundaryStrength { n_cbs, bs }
 }
 
 /// Table 8-12 — `β′` as a function of the input variable `Q` (0..=51).
@@ -951,19 +1013,19 @@ pub fn filter_luma_block_edge_gated(
     for k in 0..4 {
         let (p, q) = (p_side(&s, k), q_side(&s, k));
         let out = filter_luma_sample(p, q, dec.de, dec.dep, dec.deq, tc, bit_depth);
-        for i in 0..out.ndp {
+        for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
             let (px, py) = plane.edge_xy(ex, ey, edge, true, i, k);
             if no_filter.is_some_and(|m| m.at_luma(px, py)) {
                 continue; // §8.7.2.5.4 nDp = 0 (PCM / bypass / palette)
             }
-            s[k][3 - i] = out.p[i];
+            s[k][3 - i] = v;
         }
-        for j in 0..out.ndq {
+        for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
             let (qx, qy) = plane.edge_xy(ex, ey, edge, false, j, k);
             if no_filter.is_some_and(|m| m.at_luma(qx, qy)) {
                 continue; // §8.7.2.5.4 nDq = 0
             }
-            s[k][4 + j] = out.q[j];
+            s[k][4 + j] = v;
         }
     }
     // Store the lines back (unfiltered samples keep their values).
@@ -1378,30 +1440,58 @@ impl QpMap<'_> {
     }
 }
 
-/// Per-4×4-luma-cell in-loop-filter suppression map: `true` cells
-/// belong to a coding unit whose reconstructed samples the loop
-/// filters must not modify — a `pcm_flag == 1` CU when
+/// Suppression cell value: the loop filters (deblocking and SAO) must
+/// not modify the cell's samples — a `pcm_flag == 1` CU when
 /// `pcm_loop_filter_disabled_flag == 1` (§7.4.3.2.1), or a
-/// `cu_transquant_bypass_flag == 1` CU (§7.4.9.5). The §8.7.2.5.4 /
-/// §8.7.2.5.5 filters zero `nDp` / `nDq` on the flagged side (the
-/// decision still reads both sides); §8.7.3 SAO skips flagged samples.
+/// `cu_transquant_bypass_flag == 1` CU (§7.4.9.5).
+pub const NO_FILTER: u8 = 1;
+/// Suppression cell value: deblocking must not modify the cell's
+/// samples, SAO still applies — a `palette_mode_flag == 1` CU
+/// (§8.7.2.5.7 / §8.7.2.5.8 name it; §8.7.3.1 does not).
+pub const NO_DEBLOCK: u8 = 2;
+
+/// Per-4×4-luma-cell in-loop-filter suppression map: non-zero cells
+/// belong to a coding unit whose reconstructed samples a loop filter
+/// must not modify ([`NO_FILTER`], [`NO_DEBLOCK`]). The §8.7.2.5.7 /
+/// §8.7.2.5.8 filters zero `nDp` / `nDq` on the flagged side (the
+/// decision still reads both sides); §8.7.3 SAO skips [`NO_FILTER`]
+/// samples.
 #[derive(Debug, Clone, Copy)]
 pub struct NoFilterMap<'a> {
     /// Per-cell suppression flags, row-major.
-    pub cells: &'a [bool],
+    pub cells: &'a [u8],
     /// Cell-grid width (`ceil(pic_width / 4)`).
     pub w_cells: usize,
 }
 
 impl NoFilterMap<'_> {
-    /// Suppression flag of the cell covering luma sample
-    /// `(x_luma, y_luma)` (out-of-range positions are not suppressed).
-    #[must_use]
-    pub fn at_luma(&self, x_luma: usize, y_luma: usize) -> bool {
+    #[inline]
+    fn cell(&self, x_luma: usize, y_luma: usize) -> u8 {
         self.cells
             .get((y_luma >> 2) * self.w_cells + (x_luma >> 2))
             .copied()
-            .unwrap_or(false)
+            .unwrap_or(0)
+    }
+
+    /// Whether deblocking leaves the sample at luma position
+    /// `(x_luma, y_luma)` untouched (out-of-range positions are not
+    /// suppressed).
+    #[must_use]
+    pub fn at_luma(&self, x_luma: usize, y_luma: usize) -> bool {
+        self.cell(x_luma, y_luma) != 0
+    }
+
+    /// Whether SAO leaves the sample at luma position
+    /// `(x_luma, y_luma)` untouched.
+    #[must_use]
+    pub fn sao_at_luma(&self, x_luma: usize, y_luma: usize) -> bool {
+        self.cell(x_luma, y_luma) & NO_FILTER != 0
+    }
+
+    /// Whether any cell suppresses SAO.
+    #[must_use]
+    pub fn any_sao(&self) -> bool {
+        self.cells.iter().any(|&c| c & NO_FILTER != 0)
     }
 }
 
@@ -1751,7 +1841,7 @@ impl SampledEdges {
             EdgeType::Vertical => (self.step.0, self.step.1),
             EdgeType::Horizontal => (self.step.1, self.step.0),
         };
-        if at % across != 0 {
+        if !at.is_multiple_of(across) {
             return;
         }
         for k in (from.div_ceil(along) * along..from + len).step_by(along) {

@@ -73,11 +73,7 @@ fn reconstruct_component(mvp: i32, mvd: i32, integer_mv: bool) -> i32 {
     };
     let u = sum.rem_euclid(MV_WRAP);
     // eq 8-95 / 8-99: fold the upper half to the negative range.
-    if u >= MV_HALF {
-        u - MV_WRAP
-    } else {
-        u
-    }
+    if u >= MV_HALF { u - MV_WRAP } else { u }
 }
 
 /// §8.5.3.2.1 step 4 / 5 — reconstruct a luma motion vector `mvLX` from
@@ -836,10 +832,10 @@ pub fn derive_mvp_candidate(
     } else if avail_b {
         list.push(mv_b);
     }
-    if list.len() < 2 {
-        if let Some(c) = col {
-            list.push(c);
-        }
+    if list.len() < 2
+        && let Some(c) = col
+    {
+        list.push(c);
     }
     while list.len() < 2 {
         list.push([0, 0]);
@@ -878,6 +874,9 @@ pub struct MotionField {
     /// first inter cell (an intra-only picture — every still — carries
     /// the flags alone).
     motion: Vec<CellMotion>,
+    /// Set on the DPB stand-in of a picture a frame-thread worker is
+    /// still decoding: [`Self::cell_at`] reads the published rows.
+    pending: Option<crate::progress::Pending>,
 }
 
 const FLAG_INTRA: u8 = 1;
@@ -912,6 +911,34 @@ fn mv16(mv: Mv) -> [i16; 2] {
         "motion vector outside the §8.5.3.2 16-bit range: {mv:?}"
     );
     [mv[0] as i16, mv[1] as i16]
+}
+
+/// The reference-picture identity a [`MotionCell`] records for an
+/// inter-layer reference picture (F.8.3.4 / G.8.1.3 / H.8.1.3) derived
+/// from layer `nuh_layer_id`.
+///
+/// Every inter-layer reference picture of an access unit shares the
+/// current picture's `PicOrderCntVal`, so a POC alone cannot tell two of
+/// them apart — yet a picture predicting from two reference layers (or a
+/// motion-only and a sample-only one) holds both in its lists, and the
+/// §8.5.3.2.2 / §8.5.3.2.7 neighbour candidates, the §8.7.2.4
+/// "different reference pictures" test and the merge-candidate pruning
+/// all compare reference PICTURES. This identity is unique per
+/// reference layer and never a POC a conforming stream reaches; it only
+/// ever names a long-term reference (G.8.1.3 / H.8.1.3 mark every
+/// inter-layer reference "used for long-term reference"), so no POC
+/// distance is computed from it.
+#[inline]
+#[must_use]
+pub const fn inter_layer_ref_identity(nuh_layer_id: u8) -> i32 {
+    i32::MIN + 1 + nuh_layer_id as i32
+}
+
+/// `true` for an [`inter_layer_ref_identity`] value.
+#[inline]
+#[must_use]
+pub const fn is_inter_layer_ref_identity(identity: i32) -> bool {
+    identity > i32::MIN && identity <= i32::MIN + 64
 }
 
 /// One 4×4 block's motion / mode record in a [`MotionField`].
@@ -991,6 +1018,7 @@ impl MotionField {
             cols_4: width_4,
             flags: vec![FLAG_INTRA; width_4 * height_4],
             motion: Vec::new(),
+            pending: None,
         }
     }
 
@@ -1018,6 +1046,7 @@ impl MotionField {
             cols_4: width_4,
             flags,
             motion,
+            pending: None,
         }
     }
 
@@ -1074,7 +1103,31 @@ impl MotionField {
             cols_4,
             flags: vec![FLAG_INTRA; cols_4 * rows_4],
             motion: Vec::new(),
+            pending: None,
         }
+    }
+
+    /// The DPB stand-in of a picture still being decoded (its cells
+    /// served by `pending`).
+    pub(crate) fn pending_stand_in(
+        width_luma: usize,
+        height_luma: usize,
+        pending: crate::progress::Pending,
+    ) -> Self {
+        let mut f = Self::new_band(width_luma, height_luma, 0, 0);
+        f.pending = Some(pending);
+        f
+    }
+
+    /// A band copy of the luma rows `y0 .. y0 + rows` (`y0` a multiple
+    /// of 4) of this whole-picture field.
+    pub(crate) fn band_copy(&self, y0: usize, rows: usize) -> Self {
+        let mut band = Self::new_band(self.width_4 * 4, self.height_4 * 4, y0, rows);
+        let (by0, by1) = (band.origin_4, band.origin_4 + band.rows_4);
+        let with_motion = !self.motion.is_empty();
+        let (flags, motion) = band.storage_mut(with_motion);
+        self.export_rows(by0, by1, flags, motion);
+        band
     }
 
     /// First stored cell row.
@@ -1210,6 +1263,9 @@ impl MotionField {
     /// Panics if `(x, y)` lies outside the field.
     #[must_use]
     pub fn cell_at(&self, x: usize, y: usize) -> MotionCell {
+        if let Some(p) = &self.pending {
+            return p.0.cell_at(x, y);
+        }
         let bx = x / 4;
         let by = y / 4;
         // A band reports the unwritten background (an intra cell with
@@ -1282,14 +1338,28 @@ impl MotionField {
         w: usize,
         h: usize,
     ) -> Vec<MotionCell> {
+        let mut out = Vec::new();
+        self.snapshot_rect_into(x0, y0, w, h, &mut out);
+        out
+    }
+
+    /// [`Self::snapshot_rect`] into a reused buffer (cleared first).
+    pub(crate) fn snapshot_rect_into(
+        &self,
+        x0: usize,
+        y0: usize,
+        w: usize,
+        h: usize,
+        out: &mut Vec<MotionCell>,
+    ) {
         let (bx0, by0, bx1, by1) = self.band_rect(x0, y0, w, h);
-        let mut out = Vec::with_capacity((bx1 - bx0) * (by1 - by0));
+        out.clear();
+        out.reserve((bx1 - bx0) * (by1 - by0));
         for by in by0..by1 {
             for bx in bx0..bx1 {
                 out.push(self.cell_index(by * self.cols_4 + bx));
             }
         }
-        out
     }
 
     /// Write back a [`Self::snapshot_rect`] copy of the same rectangle.

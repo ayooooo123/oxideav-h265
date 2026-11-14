@@ -68,11 +68,28 @@ fn decode(data: &[u8], threads: usize, mut sink: impl FnMut(Event)) {
 
 /// The portable decode of `data`, then the architecture decode checked
 /// against it event by event; returns the number of output frames.
+///
+/// With more than one thread pictures decode on frame-thread workers,
+/// and a worker's error surfaces from whichever call comes next: where
+/// an error falls among the frames (and what a later picture reads of
+/// the failed one) then depends on timing, with either kernel set. Such
+/// a stream is compared in full on one thread; on several, both decodes
+/// must report an error.
 fn compare(label: &str, data: &[u8], threads: usize) -> usize {
     simd::set_enabled(false);
     let mut reference = Vec::new();
     decode(data, threads, |e| reference.push(e));
     simd::set_enabled(true);
+    let frames = reference
+        .iter()
+        .filter(|e| matches!(e, Event::Frame(_)))
+        .count();
+    if threads > 1 && frames != reference.len() {
+        let mut failed = false;
+        decode(data, threads, |e| failed |= matches!(e, Event::Error(_)));
+        assert!(failed, "{label} ({threads} threads): no error reported");
+        return frames;
+    }
     let mut at = 0;
     decode(data, threads, |e| {
         assert!(
@@ -86,10 +103,7 @@ fn compare(label: &str, data: &[u8], threads: usize) -> usize {
         reference.len(),
         "{label} ({threads} threads): event count"
     );
-    reference
-        .iter()
-        .filter(|e| matches!(e, Event::Frame(_)))
-        .count()
+    frames
 }
 
 /// Every file under `dir` (recursively) whose name ends in `suffix`, or

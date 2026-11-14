@@ -204,7 +204,16 @@ pub fn scale_coefficients(
     scaling: Option<&ScalingFactorMatrix>,
 ) -> Result<Vec<i32>, TransformError> {
     let mut d = vec![0i32; n_tbs.saturating_mul(n_tbs).min(1024)];
-    scale_coefficients_into(levels, n_tbs, q_p, bit_depth, extended_precision, scaling, (n_tbs, n_tbs), &mut d)?;
+    scale_coefficients_into(
+        levels,
+        n_tbs,
+        q_p,
+        bit_depth,
+        extended_precision,
+        scaling,
+        (n_tbs, n_tbs),
+        &mut d,
+    )?;
     Ok(d)
 }
 
@@ -222,7 +231,10 @@ pub(crate) fn scale_coefficients_into(
 ) -> Result<(), TransformError> {
     let scaler = Scaler::new(levels, n_tbs, q_p, bit_depth, extended_precision, scaling)?;
     if out.len() != n_tbs * n_tbs {
-        return Err(TransformError::LengthMismatch { expected: n_tbs * n_tbs, got: out.len() });
+        return Err(TransformError::LengthMismatch {
+            expected: n_tbs * n_tbs,
+            got: out.len(),
+        });
     }
     out.fill(0);
     for y in 0..rows {
@@ -337,7 +349,11 @@ impl<'a> Scaler<'a> {
                 return;
             }
         }
-        for (y, (row, out_row)) in levels.chunks_exact(n).zip(dst.chunks_exact_mut(n)).enumerate() {
+        for (y, (row, out_row)) in levels
+            .chunks_exact(n)
+            .zip(dst.chunks_exact_mut(n))
+            .enumerate()
+        {
             for (x, (&level, o)) in row.iter().zip(out_row).enumerate() {
                 *o = self.scale(level, x, y);
             }
@@ -353,16 +369,16 @@ impl<'a> Scaler<'a> {
         if level == 0 {
             return 0;
         }
-        if let Some(f) = self.flat_i32 {
-            if level.unsigned_abs() <= 1 << 15 {
-                let (s, b) = (self.qp_div6 as i32, self.bd_shift);
-                let value = if s < b {
-                    (level * f + (1 << (b - 1 - s))) >> (b - s)
-                } else {
-                    (level * f) << (s - b)
-                };
-                return value.clamp(self.coeff_min as i32, self.coeff_max as i32);
-            }
+        if let Some(f) = self.flat_i32
+            && level.unsigned_abs() <= 1 << 15
+        {
+            let (s, b) = (self.qp_div6 as i32, self.bd_shift);
+            let value = if s < b {
+                (level * f + (1 << (b - 1 - s))) >> (b - s)
+            } else {
+                (level * f) << (s - b)
+            };
+            return value.clamp(self.coeff_min as i32, self.coeff_max as i32);
         }
         // §8.6.3 m[ x ][ y ]: flat 16 unless an explicit ScalingFactor
         // matrix is supplied (the caller folds the "transform_skip &&
@@ -379,7 +395,7 @@ impl<'a> Scaler<'a> {
 /// §8.6.4.2 equation 8-316 — the `trType == 1` 4x4 alternate (DST-VII)
 /// transform matrix, `transMatrix[ i ][ j ]`, row-major.
 #[rustfmt::skip]
-const DST4: [[i32; 4]; 4] = [
+pub(crate) const DST4: [[i32; 4]; 4] = [
     [29,  55,  74,  84],
     [74,  74,   0, -74],
     [84, -29, -74,  55],
@@ -391,7 +407,7 @@ const DST4: [[i32; 4]; 4] = [
 /// row-major. The smaller 4 / 8 / 16 transforms subsample column `n`
 /// at stride `1 << ( 5 − log2( nTbS ) )` per equation 8-317.
 #[rustfmt::skip]
-const DCT32: [[i32; 32]; 32] = [
+pub(crate) const DCT32: [[i32; 32]; 32] = [
     [64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64],
     [90, 90, 88, 85, 82, 78, 73, 67, 61, 54, 46, 38, 31, 22, 13, 4, -4, -13, -22, -31, -38, -46, -54, -61, -67, -73, -78, -82, -85, -88, -90, -90],
     [90, 87, 80, 70, 57, 43, 25, 9, -9, -25, -43, -57, -70, -80, -87, -90, -90, -87, -80, -70, -57, -43, -25, -9, 9, 25, 43, 57, 70, 80, 87, 90],
@@ -759,11 +775,21 @@ mod simd_lane {
         pub(super) fn clip_col(self, cmin: i32, cmax: i32) -> Self {
             unsafe {
                 let shifted = vshrq_n_s32::<7>(vaddq_s32(self.0, vdupq_n_s32(64)));
-                Self(vmaxq_s32(vdupq_n_s32(cmin), vminq_s32(vdupq_n_s32(cmax), shifted)))
+                Self(vmaxq_s32(
+                    vdupq_n_s32(cmin),
+                    vminq_s32(vdupq_n_s32(cmax), shifted),
+                ))
             }
         }
         #[inline(always)]
         pub(super) fn finish_row(self, bd_shift: i32) -> [i32; 4] {
+            // bdShift == 0 is the no-shift identity (as the scalar
+            // `round_shift`).
+            if bd_shift <= 0 {
+                return self.store_arr();
+            }
+            // SAFETY: NEON is a baseline aarch64 feature; the intrinsics
+            // operate on register values only.
             unsafe {
                 let round = vdupq_n_s32(1 << (bd_shift - 1));
                 let sh = vdupq_n_s32(-bd_shift);
@@ -824,10 +850,18 @@ mod simd_lane {
         #[inline(always)]
         pub(super) fn clip_col(self, cmin: i32, cmax: i32) -> Self {
             let shifted = i32x4_shr(i32x4_add(self.0, i32x4_splat(64)), 7);
-            Self(i32x4_max(i32x4_splat(cmin), i32x4_min(i32x4_splat(cmax), shifted)))
+            Self(i32x4_max(
+                i32x4_splat(cmin),
+                i32x4_min(i32x4_splat(cmax), shifted),
+            ))
         }
         #[inline(always)]
         pub(super) fn finish_row(self, bd_shift: i32) -> [i32; 4] {
+            // bdShift == 0 is the no-shift identity (as the scalar
+            // `round_shift`).
+            if bd_shift <= 0 {
+                return self.store_arr();
+            }
             let round = i32x4_splat(1 << (bd_shift - 1));
             Self(i32x4_shr(i32x4_add(self.0, round), bd_shift as u32)).store_arr()
         }
@@ -887,8 +921,14 @@ fn simd_dct_passes_n<const N: usize>(
 ) {
     use simd_lane::SimdI32x4;
     let clip1 = |v: i32| ((v + 64) >> 7).clamp(cmin, cmax);
-    let round = 1i32 << (bd_shift - 1);
-    let finish1 = |v: i32| (v + round) >> bd_shift;
+    // bdShift == 0 is the no-shift identity (as the scalar `round_shift`).
+    let finish1 = |v: i32| {
+        if bd_shift > 0 {
+            (v + (1i32 << (bd_shift - 1))) >> bd_shift
+        } else {
+            v
+        }
+    };
 
     let mut g_buf = [0i32; 32 * 32];
     let g = &mut g_buf[..N * cols];
@@ -910,10 +950,8 @@ fn simd_dct_passes_n<const N: usize>(
 
     let mut x = 0;
     while x + 4 <= cols {
-        let y = synthesis::<i32, SimdI32x4, N>(
-            |j| SimdI32x4::load_slice(&d[j * d_stride + x..]),
-            rows,
-        );
+        let y =
+            synthesis::<i32, SimdI32x4, N>(|j| SimdI32x4::load_slice(&d[j * d_stride + x..]), rows);
         for (i, v) in y.into_iter().enumerate() {
             v.clip_col(cmin, cmax).store_slice(&mut g[i * cols + x..]);
         }
@@ -1316,7 +1354,10 @@ pub(crate) fn residual_block_into(
         });
     }
     if r.len() != count {
-        return Err(TransformError::LengthMismatch { expected: count, got: r.len() });
+        return Err(TransformError::LengthMismatch {
+            expected: count,
+            got: r.len(),
+        });
     }
 
     // §8.6.2 rotateCoeffs: 1 iff transform_skip_rotation_enabled_flag,

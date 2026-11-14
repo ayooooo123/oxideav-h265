@@ -48,13 +48,14 @@
 use std::collections::BTreeMap;
 
 use crate::encoder::hrd::{
-    buffering_period_payload, filler_data_nal_framed, pic_timing_payload, sei_prefix_nal, HrdClock,
-    HrdSignalCfg, SEI_BUFFERING_PERIOD, SEI_PIC_TIMING,
+    HrdClock, HrdSignalCfg, SEI_BUFFERING_PERIOD, SEI_PIC_TIMING, buffering_period_payload,
+    filler_data_nal_framed, pic_timing_payload, sei_prefix_nal,
 };
 use crate::encoder::inter::{
-    build_ref_lists, encode_inter_slice, FrameRecon, FrameStats, SliceSpec, TmvpSpec, YuvFrame,
+    FrameRecon, FrameStats, SliceSpec, TmvpSpec, WideRecon, YuvFrame, YuvFrameWide,
+    build_ref_lists, encode_inter_slice, narrow_frame, widen_frame,
 };
-use crate::encoder::intra::{encode_idr_intra_au_full, IntraEncodeError, SpsCfg};
+use crate::encoder::intra::{IntraEncodeError, SpsCfg, encode_idr_intra_au_full};
 use crate::encoder::loopfilter::LoopFilterCfg;
 use crate::encoder::nal::{annexb, nal_unit};
 use crate::encoder::rate::{FrameClass, RateControlCfg, RateController};
@@ -86,20 +87,51 @@ pub struct PyramidAu {
 }
 
 /// An owned 4:2:0 frame buffered until its mini-GOP completes.
+/// [`PyramidAu`] at any sample format (the output of
+/// [`PyramidEncoder::encode_frame_wide`] / [`PyramidEncoder::flush_wide`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PyramidAuWide {
+    /// The Annex B access unit.
+    pub au: Vec<u8>,
+    /// `true` for an IDR access unit.
+    pub keyframe: bool,
+    /// The frame's index in display (input) order.
+    pub display_order: usize,
+    /// The temporal layer (0 = anchors / IDR).
+    pub layer: u8,
+    /// The frame's reconstruction at the picture's depth.
+    pub recon: WideRecon,
+    /// The frame's CU mode-decision counters.
+    pub stats: FrameStats,
+    /// The `SliceQpY` this frame was coded at.
+    pub qp: i32,
+}
+
+impl PyramidAuWide {
+    fn narrow(self, fmt: crate::encoder::sample::SampleFmt) -> PyramidAu {
+        PyramidAu {
+            au: self.au,
+            keyframe: self.keyframe,
+            display_order: self.display_order,
+            layer: self.layer,
+            recon: self.recon.narrow(fmt),
+            stats: self.stats,
+            qp: self.qp,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OwnedFrame {
-    y: Vec<u8>,
-    cb: Vec<u8>,
-    cr: Vec<u8>,
+    y: Vec<u16>,
+    cb: Vec<u16>,
+    cr: Vec<u16>,
 }
 
 impl OwnedFrame {
-    fn as_yuv(&self) -> YuvFrame<'_> {
-        YuvFrame {
-            y: &self.y,
-            cb: &self.cb,
-            cr: &self.cr,
-        }
+    fn as_yuv(&self) -> YuvFrameWide<'_> {
+        YuvFrameWide::new(&self.y, &self.cb, &self.cr)
     }
 }
 
@@ -180,7 +212,10 @@ pub struct PyramidEncoder {
     /// Frames after the last anchor, awaiting their mini-GOP.
     pending: Vec<OwnedFrame>,
     /// The retained reference reconstructions, keyed by POC.
-    refs: BTreeMap<i32, FrameRecon>,
+    refs: BTreeMap<i32, WideRecon>,
+    /// The picture's chroma format and bit depths (8-bit 4:2:0 from
+    /// [`Self::new`]; any other layout from [`Self::new_fmt`]).
+    fmt: crate::encoder::sample::SampleFmt,
     /// POC of the last coded anchor (`None` before the IDR).
     anchor: Option<i32>,
     /// ABR rate controller: when set, it elects the base QP of each
@@ -225,6 +260,21 @@ pub struct PyramidEncoder {
     video_signal: Option<crate::encoder::intra::VideoSignal>,
     /// Parameter-set ids ([`Self::with_parameter_set_ids`]).
     ids: crate::encoder::intra::ParameterSetIds,
+    /// Signalled `(general_level_idc, general_tier_flag)`
+    /// ([`Self::with_level`]).
+    level: Option<(u8, bool)>,
+    /// Per-layer QP offsets ([`Self::with_layer_qp_offsets`]; `None`
+    /// = `layer * layer_qp_step`).
+    layer_qp_offsets: Option<Vec<i32>>,
+    /// Mark pictures no later picture references as TRAIL_N
+    /// ([`Self::with_non_reference_pictures`]).
+    non_ref: bool,
+    /// The next pushed frame starts a new coded video sequence
+    /// ([`Self::force_keyframe`]).
+    force_idr: bool,
+    /// Display index of the current coded video sequence's IDR
+    /// (`PicOrderCntVal` counts from it).
+    display_base: usize,
     /// Running mean absolute inter-frame luma difference (Q4) of the
     /// non-cut frame pairs seen so far — the scene-cut baseline.
     mad_avg_q4: Option<u64>,
@@ -242,7 +292,7 @@ impl PyramidEncoder {
     /// in 2..=16 is legal; non-dyadic lengths use the same midpoint
     /// schedule with exact DPB / reorder bounds).
     pub fn new(width: usize, height: usize, qp: i32, gop: usize) -> Result<Self, PyramidError> {
-        if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(CTB) || !height.is_multiple_of(CTB) {
             return Err(PyramidError::Encode(IntraEncodeError::BadDimensions {
                 width,
                 height,
@@ -265,6 +315,7 @@ impl PyramidEncoder {
             next_display: 0,
             pending: Vec::new(),
             refs: BTreeMap::new(),
+            fmt: crate::encoder::sample::SampleFmt::YUV420_8,
             anchor: None,
             rc: None,
             aq: 0,
@@ -283,11 +334,60 @@ impl PyramidEncoder {
             conformance_window: None,
             video_signal: None,
             ids: crate::encoder::intra::ParameterSetIds::default(),
+            level: None,
+            layer_qp_offsets: None,
+            non_ref: false,
+            force_idr: false,
+            display_base: 0,
         })
     }
 
     /// CTU-level rate feedback inside every picture — see
     /// [`crate::encoder::inter::LowDelayPEncoder::with_ctu_rate_control`].
+    /// [`Self::new`] for any HEIC sample layout (chroma format + bit
+    /// depth, 8..=12 bits): the pictures go through the quadtree
+    /// coder (`ctb` 64 unless [`Self::with_tree`] sets another), the
+    /// anchors through its wide intra entry, the B slices through
+    /// the same §8.5 machinery at the layout's depth. `qp` is the
+    /// `SliceQpY` in `−QpBdOffsetY ..= 51`. Frames go in through
+    /// [`Self::encode_frame_wide`] and out through
+    /// [`Self::flush_wide`].
+    ///
+    /// # Errors
+    /// As [`Self::new`], plus [`IntraEncodeError::BadDimensions`]
+    /// for a layout deeper than 12 bits.
+    pub fn new_fmt(
+        width: usize,
+        height: usize,
+        qp: i32,
+        gop: usize,
+        layout: crate::encoder::pcm::PcmLayout,
+    ) -> Result<Self, PyramidError> {
+        let fmt = crate::encoder::sample::SampleFmt::from_layout(layout);
+        if layout.bit_depth > 12 {
+            return Err(PyramidError::Encode(IntraEncodeError::BadDimensions {
+                width,
+                height,
+            }));
+        }
+        if !fmt.qp_range().contains(&qp) {
+            return Err(PyramidError::Encode(IntraEncodeError::BadQp(qp)));
+        }
+        let mut enc = Self::new(width, height, qp.max(0), gop)?;
+        enc.qp = qp;
+        enc.fmt = fmt;
+        if !fmt.is_yuv420_8() {
+            enc.tree = crate::encoder::ctu::TreeCfg::new(64);
+        }
+        Ok(enc)
+    }
+
+    /// The picture's sample format.
+    #[must_use]
+    pub fn sample_layout(&self) -> crate::encoder::pcm::PcmLayout {
+        self.fmt.layout()
+    }
+
     #[must_use]
     pub fn with_ctu_rate_control(mut self, on: bool) -> Self {
         self.ctu_rc = on;
@@ -327,6 +427,53 @@ impl PyramidEncoder {
     pub fn with_parameter_set_ids(mut self, ids: crate::encoder::intra::ParameterSetIds) -> Self {
         self.ids = ids;
         self
+    }
+
+    /// Change the average-bitrate target of a rate-controlled stream
+    /// from the next coded picture on (no effect without
+    /// [`Self::with_rate_control`]; a signalled HRD schedule keeps its
+    /// configured rate).
+    pub fn set_bit_rate(&mut self, bits_per_second: u64) {
+        if let (Some(rc), Some(cfg)) = (&mut self.rc, &mut self.rc_cfg) {
+            cfg.bits_per_second = bits_per_second;
+            rc.set_bit_rate(bits_per_second, cfg.fps_num, cfg.fps_den);
+        }
+    }
+
+    /// Signal `general_level_idc` / `general_tier_flag` explicitly
+    /// (see [`crate::encoder::inter::LowDelayPEncoder::with_level`]).
+    #[must_use]
+    pub fn with_level(mut self, level_idc: u8, high_tier: bool) -> Self {
+        self.level = Some((level_idc, high_tier));
+        self
+    }
+
+    /// Per-layer slice QP offsets: a slice on pyramid layer `l` codes
+    /// at `base + offsets[min(l, len − 1)]` (replacing the linear
+    /// [`Self::with_layer_qp_step`] ladder; `offsets[0]` applies to
+    /// the anchors).
+    #[must_use]
+    pub fn with_layer_qp_offsets(mut self, offsets: &[i32]) -> Self {
+        self.layer_qp_offsets = (!offsets.is_empty()).then(|| offsets.to_vec());
+        self
+    }
+
+    /// Code every picture that no later picture references (the
+    /// deepest pyramid layer) as a sub-layer non-reference picture
+    /// (`TRAIL_N`), dropped from the DPB once output; off by default
+    /// (every slice `TRAIL_R`).
+    #[must_use]
+    pub fn with_non_reference_pictures(mut self, on: bool) -> Self {
+        self.non_ref = on;
+        self
+    }
+
+    /// Start a new coded video sequence at the next pushed frame: the
+    /// frames buffered so far are coded first as a shorter mini-GOP
+    /// (returned by that [`Self::encode_frame`] call ahead of the
+    /// IDR), then the frame itself as an IDR.
+    pub fn force_keyframe(&mut self) {
+        self.force_idr = true;
     }
 
     /// [`Self::with_threads`] on a constructed encoder.
@@ -594,15 +741,23 @@ impl PyramidEncoder {
             still: false,
             video_signal: self.video_signal,
             ids: self.ids,
-            fmt: crate::encoder::sample::SampleFmt::YUV420_8,
+            fmt: self.fmt,
             chroma_qp_offset: 0,
+            level_idc: self.level.map(|(l, _)| l),
+            high_tier: self.level.is_some_and(|(_, t)| t),
         }
     }
 
     /// The layer-`l` slice QP over `base` (the constructor QP, or
-    /// the rate controller's per-mini-GOP election).
+    /// the rate controller's per-mini-GOP election), within the
+    /// layout's `SliceQpY` range.
     fn layer_qp(&self, base: i32, layer: u8) -> i32 {
-        (base + i32::from(layer) * self.layer_qp_step).clamp(0, 51)
+        let range = self.fmt.qp_range();
+        let offset = match &self.layer_qp_offsets {
+            Some(o) => o[usize::from(layer).min(o.len() - 1)],
+            None => i32::from(layer) * self.layer_qp_step,
+        };
+        (base + offset).clamp(*range.start(), *range.end())
     }
 
     /// Push the next DISPLAY-order frame; returns every access unit
@@ -612,7 +767,26 @@ impl PyramidEncoder {
     /// # Errors
     /// [`PyramidError::Encode`] on plane-size mismatches.
     pub fn encode_frame(&mut self, frame: &YuvFrame<'_>) -> Result<Vec<PyramidAu>, PyramidError> {
-        let (cw, ch) = (self.width / 2, self.height / 2);
+        let (y, cb, cr) = widen_frame(frame);
+        let fmt = self.fmt;
+        Ok(self
+            .encode_frame_wide(&YuvFrameWide::new(&y, &cb, &cr))?
+            .into_iter()
+            .map(|au| au.narrow(fmt))
+            .collect())
+    }
+
+    /// [`Self::encode_frame`] at the encoder's sample format
+    /// ([`Self::new_fmt`]): `u16` planes at the picture's depth,
+    /// chroma per its chroma format (empty for monochrome).
+    ///
+    /// # Errors
+    /// As [`Self::encode_frame`].
+    pub fn encode_frame_wide(
+        &mut self,
+        frame: &YuvFrameWide<'_>,
+    ) -> Result<Vec<PyramidAuWide>, PyramidError> {
+        let (cw, ch) = self.fmt.chroma_dims(self.width, self.height);
         for (plane, buf, expected) in [
             ("y", frame.y, self.width * self.height),
             ("cb", frame.cb, cw * ch),
@@ -628,6 +802,19 @@ impl PyramidEncoder {
         }
 
         self.ensure_hrd()?;
+        let mut out = Vec::new();
+        if self.force_idr && self.anchor.is_some() {
+            // Close the open coded video sequence: the buffered frames
+            // become a (shorter) mini-GOP, then this frame its IDR.
+            let n = self.pending.len();
+            if n > 0 {
+                out.extend(self.code_mini_gop(n));
+            }
+            self.anchor = None;
+            self.refs.clear();
+            self.display_base = self.next_display;
+        }
+        self.force_idr = false;
         if self.anchor.is_none() {
             // The leading IDR (POC 0, layer 0).
             let mut idr_qp = match &mut self.rc {
@@ -636,19 +823,53 @@ impl PyramidEncoder {
             };
             let sei = self.sei_prefix(true, 0);
             let sei_bits = sei.as_ref().map_or(0, |s| s.len() as u64 * 8);
-            let code = |qp: i32| {
-                encode_idr_intra_au_full(
-                    frame.y,
-                    frame.cb,
-                    frame.cr,
-                    self.width,
-                    self.height,
-                    qp,
-                    &self.sps_cfg(),
-                    &self.filters,
-                    self.aq,
-                    self.ctu_budget(),
-                )
+            // The 8-bit 4:2:0 anchor keeps the historical entry (its
+            // streams are byte-pinned); every other layout codes
+            // through the quadtree coder's wide entry.
+            let narrow = self.fmt.is_yuv420_8().then(|| narrow_frame(frame));
+            let code = |qp: i32| -> Result<(Vec<u8>, WideRecon), IntraEncodeError> {
+                match &narrow {
+                    Some((y, cb, cr)) => {
+                        let idr = encode_idr_intra_au_full(
+                            y,
+                            cb,
+                            cr,
+                            self.width,
+                            self.height,
+                            qp,
+                            &self.sps_cfg(),
+                            &self.filters,
+                            self.aq,
+                            self.ctu_budget(),
+                        )?;
+                        Ok((
+                            idr.au,
+                            WideRecon::from_narrow(idr.recon_y, idr.recon_cb, idr.recon_cr),
+                        ))
+                    }
+                    None => {
+                        let idr = crate::encoder::intra::encode_idr_intra_au_wide(
+                            [frame.y, frame.cb, frame.cr],
+                            self.width,
+                            self.height,
+                            qp,
+                            &self.sps_cfg(),
+                            &self.filters,
+                            self.aq,
+                            self.ctu_budget(),
+                        )?;
+                        Ok((
+                            idr.au,
+                            WideRecon {
+                                y: idr.recon_y,
+                                cb: idr.recon_cb,
+                                cr: idr.recon_cr,
+                                motion_field: None,
+                                halfpel: std::sync::OnceLock::new(),
+                            },
+                        ))
+                    }
+                }
             };
             let mut idr = code(idr_qp)?;
             // VBV / HRD constraint: re-encode at a higher QP until
@@ -658,35 +879,31 @@ impl PyramidEncoder {
             // the low-delay arm.
             if let Some(cap) = self.au_cap() {
                 let ceiling = self.rc.as_ref().map_or(51, RateController::max_qp);
-                while idr.au.len() as u64 * 8 + sei_bits > cap && idr_qp < ceiling {
+                while idr.0.len() as u64 * 8 + sei_bits > cap && idr_qp < ceiling {
                     idr_qp = (idr_qp + 3).min(ceiling);
                     idr = code(idr_qp)?;
                 }
             }
             if let Some(sei) = &sei {
-                crate::encoder::hrd::splice_sei_before_vcl(&mut idr.au, sei);
+                crate::encoder::hrd::splice_sei_before_vcl(&mut idr.0, sei);
             }
-            self.append_cbr_filler(&mut idr.au);
-            let recon = FrameRecon {
-                y: idr.recon_y,
-                cb: idr.recon_cb,
-                cr: idr.recon_cr,
-                // An IDR's motion field is all-intra.
-                motion_field: Some(crate::motion::MotionField::new(self.width, self.height)),
-            };
+            self.append_cbr_filler(&mut idr.0);
+            let mut recon = idr.1;
+            // An IDR's motion field is all-intra.
+            recon.motion_field = Some(crate::motion::MotionField::new(self.width, self.height));
             self.refs.insert(0, recon.clone());
             self.anchor = Some(0);
-            self.next_display = 1;
+            self.next_display = self.display_base + 1;
             if let Some(rc) = &mut self.rc {
-                rc.update(FrameClass::Intra, idr_qp, idr.au.len() as u64 * 8);
+                rc.update(FrameClass::Intra, idr_qp, idr.0.len() as u64 * 8);
             }
             if let Some((_, clock)) = &mut self.hrd {
-                clock.push_au(idr.au.len() as u64 * 8);
+                clock.push_au(idr.0.len() as u64 * 8);
             }
-            return Ok(vec![PyramidAu {
-                au: idr.au,
+            out.push(PyramidAuWide {
+                au: idr.0,
                 keyframe: true,
-                display_order: 0,
+                display_order: self.display_base,
                 layer: 0,
                 recon,
                 stats: FrameStats {
@@ -694,7 +911,8 @@ impl PyramidEncoder {
                     ..FrameStats::default()
                 },
                 qp: idr_qp,
-            }]);
+            });
+            return Ok(out);
         }
 
         // Scene-cut test against the previous input frame (the last
@@ -703,7 +921,13 @@ impl PyramidEncoder {
         // first frame of a mini-GOP is never a cut candidate).
         let cut = self.adaptive
             && self.pending.last().is_some_and(|prev| {
-                let mad = luma_mad_q4(frame.y, &prev.y, self.width, self.height);
+                let mad = luma_mad_q4(
+                    frame.y,
+                    &prev.y,
+                    self.width,
+                    self.height,
+                    u32::from(self.fmt.bit_depth_luma.saturating_sub(8)),
+                );
                 let is_cut = match self.mad_avg_q4 {
                     Some(avg) => mad > avg.saturating_mul(4) && mad > 16 << 4,
                     None => mad > 40 << 4,
@@ -716,7 +940,6 @@ impl PyramidEncoder {
                 }
                 is_cut
             });
-        let mut out = Vec::new();
         if cut {
             // Close the mini-GOP before the cut; the cut frame opens
             // the next one.
@@ -738,7 +961,7 @@ impl PyramidEncoder {
     /// Code the first `g` buffered frames (displays `a+1 ..= a+g`) as
     /// one mini-GOP in decode order and drain them; any later pending
     /// frames stay buffered for the next mini-GOP.
-    fn code_mini_gop(&mut self, g: usize) -> Vec<PyramidAu> {
+    fn code_mini_gop(&mut self, g: usize) -> Vec<PyramidAuWide> {
         let a = self.anchor.expect("mini-GOP needs an anchor");
         let g = g as i32;
         let sched = build_schedule(a, g);
@@ -766,8 +989,18 @@ impl PyramidEncoder {
             self.refs.retain(|p, _| retained.contains(p));
 
             let frame = &pending[(s.poc - a - 1) as usize];
-            let au = self.code_slice_vbv(frame.as_yuv(), s, &retained);
-            self.refs.insert(s.poc, au.recon.clone());
+            // A picture no later slice of the schedule references (and
+            // not the next anchor) is a sub-layer non-reference
+            // picture: TRAIL_N, never retained.
+            let referenced = !self.non_ref
+                || s.poc == a + g
+                || sched[i + 1..]
+                    .iter()
+                    .any(|t| t.l0 == s.poc || t.l1 == Some(s.poc));
+            let au = self.code_slice_vbv(frame.as_yuv(), s, &retained, referenced);
+            if referenced {
+                self.refs.insert(s.poc, au.recon.clone());
+            }
             out.push(au);
         }
         // Only the new anchor survives into the next mini-GOP.
@@ -783,7 +1016,13 @@ impl PyramidEncoder {
     /// buffer), and feed the rate model back — the per-temporal-layer
     /// buffer accounting: every access unit drains the model at its
     /// own decode instant, whatever pyramid layer it sits on.
-    fn code_slice_vbv(&mut self, frame: YuvFrame<'_>, s: &Sched, retained: &[i32]) -> PyramidAu {
+    fn code_slice_vbv(
+        &mut self,
+        frame: YuvFrameWide<'_>,
+        s: &Sched,
+        retained: &[i32],
+        referenced: bool,
+    ) -> PyramidAuWide {
         // Per-slice base election: the controller tracks every access
         // unit at its own decode instant (the once-per-mini-GOP
         // election under-tracked at low rates — the r451 accuracy
@@ -796,19 +1035,20 @@ impl PyramidEncoder {
         let sei = self.sei_prefix(false, s.poc as u64);
         let sei_bits = sei.as_ref().map_or(0, |s| s.len() as u64 * 8);
         let mut bump = 0i32;
-        let mut au = self.code_slice(frame, s, retained, self.layer_qp(base, s.layer));
+        let mut au = self.code_slice(frame, s, retained, self.layer_qp(base, s.layer), referenced);
         if let Some(cap) = self.au_cap() {
             let ceiling = self.rc.as_ref().map_or(51, RateController::max_qp);
             while au.au.len() as u64 * 8 + sei_bits > cap && au.qp < ceiling {
                 bump += 3;
                 let qp = (self.layer_qp(base, s.layer) + bump).min(ceiling);
-                au = self.code_slice(frame, s, retained, qp);
+                au = self.code_slice(frame, s, retained, qp, referenced);
             }
         }
         if let Some(sei) = &sei {
             crate::encoder::hrd::splice_sei_before_vcl(&mut au.au, sei);
         }
         self.append_cbr_filler(&mut au.au);
+        let fed_qp = self.layer_qp(base + bump, 0);
         if let Some(rc) = &mut self.rc {
             // Feed back at the BASE QP (not the slice's layer QP) plus
             // any VBV bump: the model then learns the layer-offset
@@ -816,11 +1056,7 @@ impl PyramidEncoder {
             // the next base election is unbiased — while a bumped
             // slice reports the QP its bits were really coded at
             // relative to the layer shape.
-            rc.update(
-                FrameClass::Inter,
-                (base + bump).clamp(0, 51),
-                au.au.len() as u64 * 8,
-            );
+            rc.update(FrameClass::Inter, fed_qp, au.au.len() as u64 * 8);
         }
         if let Some((_, clock)) = &mut self.hrd {
             clock.push_au(au.au.len() as u64 * 8);
@@ -830,9 +1066,16 @@ impl PyramidEncoder {
 
     /// Encode one scheduled P / B slice against the retained
     /// reconstructions at slice QP `qp`.
-    fn code_slice(&self, frame: YuvFrame<'_>, s: &Sched, retained: &[i32], qp: i32) -> PyramidAu {
+    fn code_slice(
+        &self,
+        frame: YuvFrameWide<'_>,
+        s: &Sched,
+        retained: &[i32],
+        qp: i32,
+        referenced: bool,
+    ) -> PyramidAuWide {
         let b_slice = s.l1.is_some();
-        let rec_of = |p: i32| -> &FrameRecon { self.refs.get(&p).expect("retained recon") };
+        let rec_of = |p: i32| -> &WideRecon { self.refs.get(&p).expect("retained recon") };
         // The used short-term sets (§8.3.4 StCurrBefore / StCurrAfter,
         // closest first): the schedule's boundaries first, then the
         // nearest other retained pictures on each side up to `refs`.
@@ -860,8 +1103,8 @@ impl PyramidEncoder {
         let n_l0 = self.num_refs.min(total);
         let n_l1 = if b_slice { self.num_refs.min(total) } else { 0 };
         let (l0_pocs, l1_pocs) = build_ref_lists(&before, &after, n_l0, n_l1);
-        let l0: Vec<(i32, &FrameRecon)> = l0_pocs.iter().map(|&p| (p, rec_of(p))).collect();
-        let l1: Vec<(i32, &FrameRecon)> = l1_pocs.iter().map(|&p| (p, rec_of(p))).collect();
+        let l0: Vec<(i32, &WideRecon)> = l0_pocs.iter().map(|&p| (p, rec_of(p))).collect();
+        let l1: Vec<(i32, &WideRecon)> = l1_pocs.iter().map(|&p| (p, rec_of(p))).collect();
         // Inline §7.4.8 RPS: negative pics closest-first, positive
         // pics closest-first; used flags mark the used sets.
         let rps_neg: Vec<(u32, bool)> = retained
@@ -897,12 +1140,14 @@ impl PyramidEncoder {
             },
             ctu_rc: self.ctu_budget(),
             threads: self.threads,
+            fmt: self.fmt,
         };
         let (rbsp, recon, stats) = encode_inter_slice(&frame, &spec, self.width, self.height);
-        PyramidAu {
-            au: annexb(&[nal_unit(1, 0, 0, &rbsp)]), // TRAIL_R
+        PyramidAuWide {
+            // TRAIL_R (1), or TRAIL_N (0) for a non-reference picture.
+            au: annexb(&[nal_unit(u8::from(referenced), 0, 0, &rbsp)]),
             keyframe: false,
-            display_order: s.poc as usize,
+            display_order: self.display_base + s.poc as usize,
             layer: s.layer,
             recon,
             stats,
@@ -916,6 +1161,15 @@ impl PyramidEncoder {
     /// encoder is ready for more input afterwards (the last flushed
     /// frame becomes the new anchor).
     pub fn flush(&mut self) -> Vec<PyramidAu> {
+        let fmt = self.fmt;
+        self.flush_wide()
+            .into_iter()
+            .map(|au| au.narrow(fmt))
+            .collect()
+    }
+
+    /// [`Self::flush`] at the encoder's sample format.
+    pub fn flush_wide(&mut self) -> Vec<PyramidAuWide> {
         if self.anchor.is_none() || self.pending.is_empty() {
             return Vec::new();
         }
@@ -926,12 +1180,13 @@ impl PyramidEncoder {
 
 /// Mean absolute luma difference between two frames in Q4 (per
 /// sample, on a 4x-subsampled grid — the scene-cut statistic).
-fn luma_mad_q4(a: &[u8], b: &[u8], width: usize, height: usize) -> u64 {
+/// `shift` = `BitDepthY − 8` keeps the statistic in 8-bit units.
+fn luma_mad_q4(a: &[u16], b: &[u16], width: usize, height: usize, shift: u32) -> u64 {
     let mut sum = 0u64;
     let mut n = 0u64;
     for j in (0..height).step_by(2) {
         for i in (0..width).step_by(2) {
-            sum += u64::from(a[j * width + i].abs_diff(b[j * width + i]));
+            sum += u64::from(a[j * width + i].abs_diff(b[j * width + i])) >> shift;
             n += 1;
         }
     }
@@ -1169,11 +1424,8 @@ mod tests {
                 / rec.y.len() as f64;
             10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
         };
-        for t in 0..n {
-            assert!(
-                psnr(&pyr.recon[t], t) > 30.0,
-                "frame {t}: pyramid luma PSNR too low"
-            );
+        for (t, rec) in pyr.recon.iter().enumerate().take(n) {
+            assert!(psnr(rec, t) > 30.0, "frame {t}: pyramid luma PSNR too low");
         }
     }
 

@@ -49,13 +49,13 @@
 
 use crate::binarization::PartMode;
 use crate::ctx_init::SliceContexts;
-use crate::deblock::{deblock_picture_full, DeblockCu, DeblockCuDesc, DeblockCuParams};
+use crate::deblock::{DeblockCu, DeblockCuDesc, DeblockCuParams, deblock_picture_full};
 use crate::encoder::bitwriter::BitWriter;
 use crate::encoder::cabac::CabacEncoder;
 use crate::encoder::sample::{Sample, SampleFmt};
 use crate::motion::MotionField;
 use crate::picture::{Picture, Plane};
-use crate::sao::{apply_sao_ctb_full, apply_sao_picture_full, ResolvedSao, ResolvedSaoComponent};
+use crate::sao::{ResolvedSao, ResolvedSaoComponent, apply_sao_ctb_full, apply_sao_picture_full};
 use crate::slice_data::{SaoComponent, SaoCtbParams};
 
 /// The fixed CTB log2 size of the bootstrap encoders (16x16).
@@ -218,6 +218,9 @@ pub(crate) struct FilterInput<'a, S: Sample = u8> {
     /// §7.3.8.3 `sao_merge_left/up_flag` candidates exist only inside
     /// the CTB's tile. `None` = a single tile.
     pub tile_ids: Option<&'a [u32]>,
+    /// Elect the slice β / tC offsets over the {−2, 0, 2}² sweep;
+    /// `false` measures only the zero offsets against filtering off.
+    pub deblock_sweep: bool,
 }
 
 /// The quadtree coder's deblocking inputs (see [`FilterInput::tree`]).
@@ -800,8 +803,13 @@ pub(crate) fn filter_frame<S: Sample>(
         // (override group: ~3 bits + the two se(v) fields).
         let mut best_pic = pre.clone();
         let mut best_cost = ssd(&pre) + input.lambda;
-        for beta in [-2i32, 0, 2] {
-            for tc in [-2i32, 0, 2] {
+        let offsets: &[i32] = if input.deblock_sweep {
+            &[-2, 0, 2]
+        } else {
+            &[0]
+        };
+        for &beta in offsets {
+            for &tc in offsets {
                 let mut filtered = pre.clone();
                 match &input.tree {
                     None => {
@@ -905,9 +913,7 @@ pub(crate) fn filter_frame<S: Sample>(
             }
             // §7.3.8.3: the merge candidates must lie in the same tile.
             let same_tile = |other: usize| -> bool {
-                input
-                    .tile_ids
-                    .map_or(true, |ids| ids[other] == ids[ctb_idx])
+                input.tile_ids.is_none_or(|ids| ids[other] == ids[ctb_idx])
             };
             let can_left = rx > 0 && same_tile(ctb_idx - 1);
             let can_up = ry > 0 && same_tile(ctb_idx - ctbs_x);
@@ -1139,7 +1145,7 @@ mod tests {
     use super::*;
     use crate::bitreader::BitReader;
     use crate::cabac::CabacEngine;
-    use crate::slice_data::{decode_sao, SliceDataParams};
+    use crate::slice_data::{SliceDataParams, decode_sao};
 
     fn sao_params(sao_luma: bool, sao_chroma: bool) -> SliceDataParams {
         SliceDataParams {
@@ -1400,6 +1406,7 @@ mod tests {
             ctb_log2: 4,
             tree: None,
             tile_ids: None,
+            deblock_sweep: true,
         };
         let out = filter_frame(&input, &LoopFilterCfg::all());
         assert!(out.slice_sao_luma || out.slice_sao_chroma, "SAO elected");
@@ -1483,6 +1490,7 @@ mod tests {
             ctb_log2: 4,
             tree: None,
             tile_ids: None,
+            deblock_sweep: true,
         };
         let cfg = LoopFilterCfg {
             deblocking: true,

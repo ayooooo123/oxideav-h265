@@ -19,14 +19,16 @@
 use std::collections::VecDeque;
 
 use oxideav_core::{
-    CodecId, CodecParameters, Decoder, Error, Frame, Packet, PixelFormat, Result, VideoFrame,
-    VideoPlane,
+    CodecId, CodecOptions, CodecOptionsStruct, CodecParameters, Decoder, Error, Frame,
+    LayerIdentity, LayerInfo, OptionField, OptionKind, OptionValue, Packet, PixelFormat, Result,
+    VideoFrame, VideoPlane, parse_options,
 };
 
 use crate::hvcc::{
     extradata_is_hvcc, extradata_is_lhvc, parse_hvcc_with_len, parse_lhvc, split_length_prefixed,
 };
-use crate::picture::{sub_wh_c, Picture, Plane};
+use crate::out_shape::{OutShape, pixel_format};
+use crate::picture::{Picture, Plane, sub_wh_c};
 use crate::sequence::{CropWindow, DecodedFrame, LayerTarget, SequenceDecoder};
 
 /// The default reorder depth when no SPS has been activated yet (the
@@ -40,8 +42,8 @@ pub struct H265Decoder {
     /// Decoded pictures not yet emitted, sorted on demand by
     /// `(cvs_index, poc)`.
     reorder: Vec<DecodedFrame>,
-    /// Frames ready to hand out, each with its [`Layout`].
-    ready: VecDeque<(Frame, Layout)>,
+    /// Frames ready to hand out, in output order.
+    ready: VecDeque<Ready>,
     /// The [`Layout`] of the frame `receive_frame` last returned.
     last_output: Option<Layout>,
     /// `Some(n)` when the extradata was an `hvcC` record: packets are
@@ -50,6 +52,33 @@ pub struct H265Decoder {
     /// `None` for Annex B packets.
     nal_length_size: Option<usize>,
     flushed: bool,
+    /// The description `output_params` answers: that of the last
+    /// shape-bearing frame `receive_frame` returned (or announced with
+    /// a `Frame::StreamParams` event).
+    emitted: Option<OutDesc>,
+    /// `Decoder::output_params_generation` — bumped, together with a
+    /// `Frame::StreamParams` event, when the next shape-bearing frame's
+    /// description differs from `emitted`.
+    params_generation: u64,
+}
+
+/// What `output_params` states about the frames: the picture shape
+/// plus, for a multi-layer stream, the layer structure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutDesc {
+    shape: OutShape,
+    layers: Vec<LayerInfo>,
+}
+
+/// One frame waiting in output order.
+struct Ready {
+    frame: Frame,
+    /// `Some` for a *shape-bearing* frame — every frame of a
+    /// single-layer stream; of a multi-layer stream, the frames of the
+    /// highest output layer (the layer `output_params` describes).
+    desc: Option<OutDesc>,
+    /// Its visible size and pixel layout.
+    layout: Layout,
 }
 
 impl std::fmt::Debug for H265Decoder {
@@ -59,6 +88,167 @@ impl std::fmt::Debug for H265Decoder {
             .field("reorder", &self.reorder.len())
             .field("ready", &self.ready.len())
             .finish()
+    }
+}
+
+/// The decoder's options: the typed form of the `CodecParameters::
+/// options` keys [`make_decoder`] reads, and the argument of
+/// [`make_decoder_with_options`]. All of them concern multi-layer
+/// (Annex F / G / H) streams; a single-layer stream ignores them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct H265DecoderOptions {
+    /// `layer`: decode the layer with this `nuh_layer_id` (0..=63) plus
+    /// its reference layers, and output it alone.
+    pub layer: Option<u32>,
+    /// `view`: as `layer`, selecting the layer that carries this
+    /// Annex G `ViewId` (0..=65535). Ignored when `layer` is set.
+    pub view: Option<u32>,
+    /// `ols`: decode and output this output layer set. Ignored when
+    /// `layer` or `view` is set.
+    pub ols: Option<u32>,
+    /// `layerset`: decode and output every layer of this layer set —
+    /// a primary picture together with its auxiliary (alpha / depth)
+    /// layers, whatever the output layer sets select. Ignored when
+    /// `layer`, `view` or `ols` is set.
+    pub layer_set: Option<u32>,
+    /// `output_uninitialized_layers`: also output the pictures of an
+    /// enhancement layer whose `LayerInitializedFlag` is still 0 — a
+    /// layer entered at a non-IRAP picture, which F.8.1.6 decodes
+    /// without output until the layer's next IRAP picture. Off by
+    /// default. See
+    /// [`SequenceDecoder::set_output_uninitialized_layers`].
+    pub output_uninitialized_layers: bool,
+}
+
+impl H265DecoderOptions {
+    /// The defaults: the highest output layer set, conforming output.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [`Self::layer`].
+    #[must_use]
+    pub fn with_layer(mut self, nuh_layer_id: u32) -> Self {
+        self.layer = Some(nuh_layer_id);
+        self
+    }
+
+    /// Set [`Self::view`].
+    #[must_use]
+    pub fn with_view(mut self, view_id: u32) -> Self {
+        self.view = Some(view_id);
+        self
+    }
+
+    /// Set [`Self::ols`].
+    #[must_use]
+    pub fn with_ols(mut self, ols_idx: u32) -> Self {
+        self.ols = Some(ols_idx);
+        self
+    }
+
+    /// Set [`Self::layer_set`].
+    #[must_use]
+    pub fn with_layer_set(mut self, ls_idx: u32) -> Self {
+        self.layer_set = Some(ls_idx);
+        self
+    }
+
+    /// Set [`Self::output_uninitialized_layers`].
+    #[must_use]
+    pub fn with_output_uninitialized_layers(mut self, enabled: bool) -> Self {
+        self.output_uninitialized_layers = enabled;
+        self
+    }
+
+    /// The options a `CodecParameters::options` bag states; keys this
+    /// decoder does not know are left alone.
+    ///
+    /// # Errors
+    /// [`Error::InvalidData`] when a known key holds a malformed value.
+    pub fn from_codec_options(options: &CodecOptions) -> Result<Self> {
+        let mut known = CodecOptions::new();
+        for (k, v) in options.iter() {
+            if Self::SCHEMA.iter().any(|f| f.name == k) {
+                known.insert(k, v);
+            }
+        }
+        parse_options::<Self>(&known).map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))
+    }
+
+    fn layer_target(&self) -> Result<LayerTarget> {
+        Ok(match (self.layer, self.view, self.ols) {
+            (Some(l), _, _) if l < 64 => LayerTarget::Layer(l as u8),
+            (Some(l), _, _) => {
+                return Err(Error::InvalidData(format!(
+                    "h265 decode: layer must be 0..=63, got {l}"
+                )));
+            }
+            (None, Some(v), _) if v <= u32::from(u16::MAX) => LayerTarget::View(v as u16),
+            (None, Some(v), _) => {
+                return Err(Error::InvalidData(format!(
+                    "h265 decode: view must be 0..=65535, got {v}"
+                )));
+            }
+            (None, None, Some(o)) => LayerTarget::Ols(o as usize),
+            (None, None, None) => match self.layer_set {
+                Some(ls) => LayerTarget::LayerSet(ls as usize),
+                None => LayerTarget::HighestOls,
+            },
+        })
+    }
+}
+
+impl CodecOptionsStruct for H265DecoderOptions {
+    const SCHEMA: &'static [OptionField] = &[
+        OptionField {
+            name: "layer",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "multi-layer: decode this nuh_layer_id (0..=63) and its reference layers, output it alone (unset: the highest output layer set)",
+        },
+        OptionField {
+            name: "view",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "multi-layer: as layer, for the layer carrying this ViewId (unset: the highest output layer set)",
+        },
+        OptionField {
+            name: "ols",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "multi-layer: decode and output this output layer set (unset: the highest one)",
+        },
+        OptionField {
+            name: "layerset",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "multi-layer: decode and output every layer of this layer set, auxiliary layers included (unset: the highest output layer set)",
+        },
+        OptionField {
+            name: "output_uninitialized_layers",
+            kind: OptionKind::Bool,
+            default: OptionValue::Bool(false),
+            help: "multi-layer: also output the pictures of an enhancement layer not initialized yet (entered at a non-IRAP picture)",
+        },
+    ];
+
+    fn apply(&mut self, key: &str, value: &OptionValue) -> Result<()> {
+        match key {
+            "layer" => self.layer = Some(value.as_u32()?),
+            "view" => self.view = Some(value.as_u32()?),
+            "ols" => self.ols = Some(value.as_u32()?),
+            "layerset" => self.layer_set = Some(value.as_u32()?),
+            "output_uninitialized_layers" => {
+                self.output_uninitialized_layers = value.as_bool()?;
+            }
+            other => {
+                return Err(Error::InvalidData(format!("unknown option '{other}'")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -78,43 +268,53 @@ impl std::fmt::Debug for H265Decoder {
 /// ignore them): `layer=<nuh_layer_id>` decodes that layer (plus its
 /// reference layers) and outputs it alone, `view=<ViewId>` selects the
 /// layer carrying that Annex G view, `ols=<idx>` selects an output
-/// layer set. Without any, the highest output layer set is decoded and
+/// layer set, `layerset=<idx>` decodes and outputs every layer of a
+/// layer set (a primary picture with its auxiliary layers). Without any, the highest output layer set is decoded and
 /// every one of its output layers is emitted — the frames of one access
 /// unit come out consecutively in increasing `nuh_layer_id` order (the
 /// base view first, then the second view).
+/// `output_uninitialized_layers` (a boolean; default off) also emits the pictures of an
+/// enhancement layer that is not initialized yet — a layer entered at
+/// a non-IRAP picture, which F.8.1.6 otherwise decodes without output
+/// ([`SequenceDecoder::set_output_uninitialized_layers`]).
+/// [`H265DecoderOptions`] is the typed form of these keys (its schema
+/// is declared on the registry entry); keys it does not list are
+/// ignored.
+///
+/// Output description: `output_params` answers from the parameter sets
+/// before the first frame, then describes the frames returned. A new
+/// active SPS (or VPS layer structure) that changes it is announced by
+/// one [`Frame::StreamParams`] event immediately before the first
+/// frame of the new shape — frames of the old shape still queued for
+/// reordering come out first — and `output_params_generation` moves by
+/// one at that event. For a multi-layer stream the description is that
+/// of the **highest output layer** (the highest `nuh_layer_id` the
+/// target output layer set outputs); frames of lower output layers keep
+/// their own plane geometry and never move the generation, since
+/// `CodecParameters` states one picture shape per stream.
 ///
 /// # Errors
 /// [`Error::InvalidData`] when the `extradata` or an option fails to
 /// parse.
 pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+    let options = H265DecoderOptions::from_codec_options(&params.options)?;
+    make_decoder_with_options(params, &options)
+}
+
+/// [`make_decoder`] with the options given in typed form: `options`
+/// replaces whatever `params.options` holds.
+///
+/// # Errors
+/// [`Error::InvalidData`] when the `extradata` fails to parse or an
+/// option is out of range.
+pub fn make_decoder_with_options(
+    params: &CodecParameters,
+    options: &H265DecoderOptions,
+) -> Result<Box<dyn Decoder>> {
     let mut seq = SequenceDecoder::new();
     let mut nal_length_size = None;
-    let parse_u32 = |key: &str| -> Result<Option<u32>> {
-        match params.options.get(key) {
-            None => Ok(None),
-            Some(v) => v.parse::<u32>().map(Some).map_err(|_| {
-                Error::InvalidData(format!("h265 decode: {key} must be an integer, got {v:?}"))
-            }),
-        }
-    };
-    let (layer, view, ols) = (parse_u32("layer")?, parse_u32("view")?, parse_u32("ols")?);
-    let target = match (layer, view, ols) {
-        (Some(l), _, _) if l < 64 => LayerTarget::Layer(l as u8),
-        (Some(l), _, _) => {
-            return Err(Error::InvalidData(format!(
-                "h265 decode: layer must be 0..=63, got {l}"
-            )))
-        }
-        (None, Some(v), _) if v <= u32::from(u16::MAX) => LayerTarget::View(v as u16),
-        (None, Some(v), _) => {
-            return Err(Error::InvalidData(format!(
-                "h265 decode: view must be 0..=65535, got {v}"
-            )))
-        }
-        (None, None, Some(o)) => LayerTarget::Ols(o as usize),
-        (None, None, None) => LayerTarget::HighestOls,
-    };
-    seq.set_layer_target(target);
+    seq.set_layer_target(options.layer_target()?);
+    seq.set_output_uninitialized_layers(options.output_uninitialized_layers);
     if !params.extradata.is_empty() {
         if extradata_is_hvcc(&params.extradata) {
             // hvcC record: out-of-band VPS/SPS/PPS (+ SEI) arrays,
@@ -155,6 +355,8 @@ pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
         last_output: None,
         nal_length_size,
         flushed: false,
+        emitted: None,
+        params_generation: 0,
     }))
 }
 
@@ -162,11 +364,24 @@ impl H265Decoder {
     /// Move decoded pictures into the reorder buffer and emit every
     /// frame that is guaranteed next in output order.
     fn drain(&mut self, flush: bool) {
-        self.reorder.extend(self.seq.take_decoded());
-        if self.seq.take_no_output_prior() {
-            let cur_cvs = self.seq.cvs_index();
-            self.reorder.retain(|f| f.cvs_index >= cur_cvs);
+        // Decode order. A picture that empties the DPB without output
+        // (§C.5.2.2) drops the pictures of earlier coded video sequences
+        // still queued when it is reached: the ones before it are queued
+        // and bumped first, as they were when it was decoded.
+        for f in self.seq.take_decoded() {
+            if f.no_output_of_prior_pics {
+                self.emit(false);
+                let cvs = f.cvs_index;
+                self.reorder.retain(|p| p.cvs_index >= cvs);
+            }
+            self.reorder.push(f);
         }
+        self.emit(flush);
+    }
+
+    /// Emit every queued frame that is guaranteed next in output order
+    /// (every queued frame on a `flush`).
+    fn emit(&mut self, flush: bool) {
         // Output order: POC within a CVS, the layers of one access unit
         // consecutively by increasing nuh_layer_id.
         self.reorder
@@ -186,6 +401,11 @@ impl H265Decoder {
         // continues; a flush ends the stream, so they are freed as soon
         // as they are packed.
         let recycle = !flush;
+        let layers = self.seq.layer_structure();
+        // The layer `output_params` describes: the highest output layer
+        // of the decoded layer plan (layer 0 for a single-layer stream).
+        let described_layer = self.seq.layer_plan().1.into_iter().max().unwrap_or(0);
+        let layer_infos = layers.as_ref().map(|l| layer_infos(l)).unwrap_or_default();
         while self.reorder.len() > depth {
             let f = self.reorder.remove(0);
             if !f.output {
@@ -197,15 +417,88 @@ impl H265Decoder {
                 continue;
             }
             let layout = frame_layout(&f.picture, &f.crop);
+            let (_, _, width, height) = visible_window(&f.picture, &f.crop);
+            let shape = OutShape {
+                width: width as u32,
+                height: height as u32,
+                pixel_format: layout.1,
+                traits: self.seq.frame_traits(f.cvs_index, f.layer_id),
+            };
             // §7.4.3.2.1 — output the conformance-cropped picture,
             // packed straight from the decoded planes.
-            let frame = video_frame_owned(f.picture, &f.crop, f.pts, |plane| {
+            let mut frame = video_frame_owned(f.picture, &f.crop, f.pts, |plane| {
                 if recycle {
                     self.seq.recycle_plane(plane);
                 }
             });
-            self.ready.push_back((Frame::Video(frame), layout));
+            if let Some(structure) = &layers {
+                // A multi-layer stream: every frame names its layer, view
+                // and access unit (the per-frame identity pairing with
+                // the `CodecParameters::layers` description).
+                let mut id = LayerIdentity::new(u16::from(f.layer_id)).with_access_unit(f.au_index);
+                if let Some(v) = structure
+                    .iter()
+                    .find(|l| l.layer_id == f.layer_id)
+                    .and_then(|l| l.view_id)
+                {
+                    id = id.with_view_id(v);
+                }
+                frame.set_layer(id);
+            }
+            let desc = (f.layer_id == described_layer).then(|| OutDesc {
+                shape,
+                layers: layer_infos.clone(),
+            });
+            self.ready.push_back(Ready {
+                frame: Frame::Video(frame),
+                desc,
+                layout,
+            });
         }
+        // Coded video sequences no queued picture belongs to any more
+        // keep no output traits.
+        if let Some(oldest) = self.reorder.iter().map(|f| f.cvs_index).min() {
+            self.seq.forget_traits_before(oldest);
+        }
+    }
+
+    /// The description of the output before the first shape-bearing
+    /// frame: the next one released, else the parameter sets.
+    fn announced(&self) -> Option<OutDesc> {
+        if let Some(d) = self.ready.iter().find_map(|r| r.desc.as_ref()) {
+            return Some(d.clone());
+        }
+        let shape = self.seq.announced_shape()?;
+        let layers = self
+            .seq
+            .layer_structure()
+            .map(|l| layer_infos(&l))
+            .unwrap_or_default();
+        Some(OutDesc { shape, layers })
+    }
+
+    /// The next item of `receive_frame`: the next ready frame, or — when
+    /// it is the first shape-bearing frame of a new description — the
+    /// `Frame::StreamParams` event announcing it (the frame itself stays
+    /// queued and comes out on the next call). The description and the
+    /// generation move together, exactly when the event is returned;
+    /// the first description resolves silently.
+    fn next_ready(&mut self) -> Option<Frame> {
+        let front = self.ready.front()?;
+        if let Some(desc) = &front.desc
+            && self.emitted.as_ref() != Some(desc)
+        {
+            let first = self.emitted.is_none();
+            self.emitted = Some(desc.clone());
+            if !first {
+                self.params_generation = self.params_generation.wrapping_add(1);
+                let params = self.output_params().expect("a description was just set");
+                return Some(Frame::StreamParams(Box::new(params)));
+            }
+        }
+        let ready = self.ready.pop_front()?;
+        self.last_output = Some(ready.layout);
+        Some(ready.frame)
     }
 
     /// The [`Layout`] `output_*` report: the frame last returned, or before
@@ -213,7 +506,7 @@ impl H265Decoder {
     /// no decoded picture uses yet).
     fn reported_layout(&self) -> Option<Layout> {
         self.last_output.or_else(|| {
-            self.ready.front().map(|(_, layout)| *layout).or_else(|| {
+            self.ready.front().map(|r| r.layout).or_else(|| {
                 self.reorder
                     .iter()
                     .find(|f| f.output)
@@ -221,6 +514,25 @@ impl H265Decoder {
             })
         })
     }
+}
+
+/// The `CodecParameters::layers` description of a VPS layer structure.
+fn layer_infos(structure: &[crate::sequence::LayerDescription]) -> Vec<LayerInfo> {
+    structure
+        .iter()
+        .map(|l| {
+            let info = LayerInfo::new(u16::from(l.layer_id)).with_depends_on(
+                l.direct_ref_layers
+                    .iter()
+                    .map(|&r| u16::from(r))
+                    .collect::<Vec<_>>(),
+            );
+            match l.view_id {
+                Some(v) => info.with_view_id(v),
+                None => info,
+            }
+        })
+        .collect()
 }
 
 impl Decoder for H265Decoder {
@@ -253,15 +565,13 @@ impl Decoder for H265Decoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some((f, layout)) = self.ready.pop_front() {
-            self.last_output = Some(layout);
+        if let Some(f) = self.next_ready() {
             return Ok(f);
         }
         if self.flushed {
             if !self.reorder.is_empty() {
                 self.drain(true);
-                if let Some((f, layout)) = self.ready.pop_front() {
-                    self.last_output = Some(layout);
+                if let Some(f) = self.next_ready() {
                     return Ok(f);
                 }
             }
@@ -278,10 +588,40 @@ impl Decoder for H265Decoder {
         self.reported_layout().and_then(|(_, format)| format)
     }
 
+    fn output_params(&self) -> Option<CodecParameters> {
+        let desc = match &self.emitted {
+            Some(d) => d.clone(),
+            None => self.announced()?,
+        };
+        let mut params = desc.shape.to_params(&self.codec_id);
+        // A multi-layer stream: its layer structure from the VPS.
+        params.layers = desc.layers;
+        Some(params)
+    }
+
+    fn output_params_generation(&self) -> u64 {
+        self.params_generation
+    }
     fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
         // Bounded through the core contract: at most `threads` workers
         // for the per-picture wavefront / row-parallel filters.
         self.seq.set_threads(ctx.threads);
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        // A seek: nothing decoded before it is output. The description
+        // of the last returned frame stays until the first frame of the
+        // new position is about to be returned (the generation moves,
+        // with a `Frame::StreamParams` event, only then and only if the
+        // description differs).
+        self.seq
+            .reset()
+            .map_err(|e| Error::InvalidData(format!("h265 reset: {e}")))?;
+        self.reorder.clear();
+        self.ready.clear();
+        self.last_output = None;
+        self.flushed = false;
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -298,19 +638,7 @@ impl Decoder for H265Decoder {
         self.drain(true);
         flushed.map_err(|e| Error::InvalidData(format!("h265 flush: {e}")))
     }
-
-    fn reset(&mut self) -> Result<()> {
-        self.ready.clear();
-        self.reorder.clear();
-        self.flushed = false;
-        self.last_output = None;
-        self.seq
-            .reset()
-            .map_err(|e| Error::InvalidData(format!("h265 reset: {e}")))?;
-        Ok(())
-    }
 }
-
 
 /// The visible size and pixel layout of an output frame: `None` dimensions
 /// for an empty cropped window, `None` layout where no [`PixelFormat`]
@@ -331,39 +659,12 @@ fn frame_layout(pic: &Picture, crop: &CropWindow) -> Layout {
     let dims = (w > 0 && h > 0)
         .then(|| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
         .flatten();
-    (dims, pixel_format(pic))
-}
-
-/// The [`PixelFormat`] of [`video_frame_owned`]'s planes: one byte per
-/// 8-bit sample, else little-endian 16-bit words. `None` for depths no
-/// format names (9, 11, 13–15 bits) and for luma and chroma of different
-/// depths.
-fn pixel_format(pic: &Picture) -> Option<PixelFormat> {
-    use PixelFormat::*;
-    let cat = pic.chroma_array_type();
-    let depth = pic.bit_depth(Plane::Luma);
-    if cat != 0 && pic.bit_depth(Plane::Cb) != depth {
-        return None;
-    }
-    Some(match (cat, depth) {
-        (0, 8) => Gray8,
-        (0, 10) => Gray10Le,
-        (0, 12) => Gray12Le,
-        (0, 16) => Gray16Le,
-        (1, 8) => Yuv420P,
-        (1, 10) => Yuv420P10Le,
-        (1, 12) => Yuv420P12Le,
-        (1, 16) => Yuv420P16Le,
-        (2, 8) => Yuv422P,
-        (2, 10) => Yuv422P10Le,
-        (2, 12) => Yuv422P12Le,
-        (2, 16) => Yuv422P16Le,
-        (3, 8) => Yuv444P,
-        (3, 10) => Yuv444P10Le,
-        (3, 12) => Yuv444P12Le,
-        (3, 16) => Yuv444P16Le,
-        _ => return None,
-    })
+    let format = pixel_format(
+        pic.chroma_array_type(),
+        pic.bit_depth(Plane::Luma),
+        pic.bit_depth(Plane::Cb),
+    );
+    (dims, format)
 }
 
 /// Pack the §7.4.3.2.1 conformance-cropped window of a reconstructed

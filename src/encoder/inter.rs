@@ -40,39 +40,39 @@
 //! buffer is bit-identical to a conforming decoder's output (in-loop
 //! filters are off), which the roundtrip tests pin frame by frame.
 
-use crate::availability::{PictureTiling, TilingParams, MODE_INTRA};
+use crate::availability::{MODE_INTRA, PictureTiling, TilingParams};
 use crate::binarization::{
-    cbf_cb_ctx_inc, cbf_cr_ctx_inc, cbf_luma_ctx_inc, cu_skip_flag_ctx_inc,
-    intra_luma_cand_mode_list, CuPredMode, InterPredIdc, MvdComponent,
+    CuPredMode, InterPredIdc, MvdComponent, cbf_cb_ctx_inc, cbf_cr_ctx_inc, cbf_luma_ctx_inc,
+    cu_skip_flag_ctx_inc, intra_luma_cand_mode_list,
 };
 use crate::cabac::init_type;
 use crate::ctx_init::SliceContexts;
 use crate::encoder::bitwriter::BitWriter;
 use crate::encoder::cabac::CabacEncoder;
 use crate::encoder::hrd::{
-    buffering_period_payload, filler_data_nal_framed, pic_timing_payload, sei_prefix_nal, HrdClock,
-    HrdSignalCfg, SEI_BUFFERING_PERIOD, SEI_PIC_TIMING,
+    HrdClock, HrdSignalCfg, SEI_BUFFERING_PERIOD, SEI_PIC_TIMING, buffering_period_payload,
+    filler_data_nal_framed, pic_timing_payload, sei_prefix_nal,
 };
 use crate::encoder::intra::{
-    chroma_qp_420, code_tb, encode_cu_qp_delta, encode_idr_intra_au_full, gather_refs, pred_params,
-    search_best_mode, ssd, zscan_avail, IntraEncodeError, SpsCfg,
+    IntraEncodeError, SpsCfg, chroma_qp_420, code_tb, encode_cu_qp_delta, encode_idr_intra_au_full,
+    gather_refs, pred_params, search_best_mode, ssd, zscan_avail,
 };
 use crate::encoder::loopfilter::{
-    encode_sao_ctb, filter_frame, CtbShape, FilterInput, LoopFilterCfg,
+    CtbShape, FilterInput, LoopFilterCfg, encode_sao_ctb, filter_frame,
 };
 use crate::encoder::nal::{annexb, nal_unit};
 use crate::encoder::rate::{FrameClass, RateControlCfg, RateController};
 use crate::encoder::residual::encode_residual_coding;
 use crate::encoder::sample::SampleFmt;
 use crate::inter_pred::{
-    predict_inter_pu_weighted, InterPredGeometry, InterPrediction, ListPrediction, RefPlane,
+    InterPredGeometry, InterPrediction, ListPrediction, RefPlane, predict_inter_pu_weighted,
 };
 use crate::inter_recon::SliceWpTables;
 use crate::intra_mode_field::{IntraModeField, Neighbour};
-use crate::intra_pred::{intra_predict_with_substitution, Component as PredComponent};
-use crate::motion::{derive_chroma_mv, MotionCell, MotionField, Mv};
-use crate::pu_mv::{resolve_pu_motion, PartMode, PuGeometry, PuMotion, PuMvContext};
-use crate::residual::{residual_coding_scan_idx, ResidualCodingParams};
+use crate::intra_pred::{Component as PredComponent, intra_predict_with_substitution};
+use crate::motion::{MotionCell, MotionField, Mv, derive_chroma_mv};
+use crate::pu_mv::{PartMode, PuGeometry, PuMotion, PuMvContext, resolve_pu_motion};
+use crate::residual::{ResidualCodingParams, residual_coding_scan_idx};
 use crate::slice_data::PredictionUnit;
 use crate::transform::{Component, PredMode};
 
@@ -81,7 +81,6 @@ const CTB_LOG2: u32 = 4;
 /// The fixed CTB size.
 const CTB: usize = 1 << CTB_LOG2;
 /// Fixed 8-bit depth.
-const BIT_DEPTH: u8 = 8;
 /// `MaxNumMergeCand` (§7.4.7.1) — `five_minus_max_num_merge_cand = 0`.
 const MAX_MERGE: usize = 5;
 /// The greedy integer-search iteration cap (diamond steps).
@@ -103,6 +102,94 @@ pub struct YuvFrame<'a> {
     pub cb: &'a [u8],
     /// Cr plane.
     pub cr: &'a [u8],
+}
+
+/// One input frame of ANY chroma format / bit depth (borrowed `u16`
+/// planes at the picture's depth; the chroma planes sized per
+/// Table 6-1 and empty for monochrome) — the wide twin of
+/// [`YuvFrame`], for [`LowDelayPEncoder::encode_frame_wide`] /
+/// [`crate::encoder::pyramid::PyramidEncoder::encode_frame_wide`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct YuvFrameWide<'a> {
+    /// Luma plane, `width * height` samples.
+    pub y: &'a [u16],
+    /// Cb plane (`SubWidthC` / `SubHeightC` subsampled; empty for
+    /// monochrome).
+    pub cb: &'a [u16],
+    /// Cr plane.
+    pub cr: &'a [u16],
+}
+
+impl<'a> YuvFrameWide<'a> {
+    /// Borrow three planes.
+    #[must_use]
+    pub fn new(y: &'a [u16], cb: &'a [u16], cr: &'a [u16]) -> Self {
+        Self { y, cb, cr }
+    }
+}
+
+/// [`FrameRecon`] at any sample format: `u16` samples at the
+/// picture's bit depth, chroma per its chroma format (empty for
+/// monochrome).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct WideRecon {
+    /// Reconstructed luma plane.
+    pub y: Vec<u16>,
+    /// Reconstructed Cb plane.
+    pub cb: Vec<u16>,
+    /// Reconstructed Cr plane.
+    pub cr: Vec<u16>,
+    /// The picture's decoded motion field (see
+    /// [`FrameRecon::motion_field`]).
+    pub motion_field: Option<MotionField>,
+    /// The half-sample planes the speed-first motion search reads,
+    /// built on first use as a reference.
+    pub(crate) halfpel: std::sync::OnceLock<std::sync::Arc<crate::encoder::ctu::HalfPel>>,
+}
+
+impl WideRecon {
+    /// The 8-bit view: on an 8-bit picture the samples themselves; on
+    /// a deeper picture the top eight bits of every sample.
+    pub(crate) fn narrow(&self, fmt: SampleFmt) -> FrameRecon {
+        let narrow = |v: &[u16], bd: u8| -> Vec<u8> {
+            let shift = u32::from(bd.saturating_sub(8));
+            v.iter().map(|&s| (s >> shift) as u8).collect()
+        };
+        FrameRecon {
+            y: narrow(&self.y, fmt.bit_depth_luma),
+            cb: narrow(&self.cb, fmt.bit_depth_chroma),
+            cr: narrow(&self.cr, fmt.bit_depth_chroma),
+            motion_field: self.motion_field.clone(),
+        }
+    }
+
+    /// Widen an 8-bit reconstruction.
+    pub(crate) fn from_narrow(y: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>) -> Self {
+        Self {
+            y: crate::encoder::ctu::widen(&y),
+            cb: crate::encoder::ctu::widen(&cb),
+            cr: crate::encoder::ctu::widen(&cr),
+            motion_field: None,
+            halfpel: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// The owned `u16` planes of an 8-bit [`YuvFrame`].
+pub(crate) fn widen_frame(frame: &YuvFrame<'_>) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    (
+        crate::encoder::ctu::widen(frame.y),
+        crate::encoder::ctu::widen(frame.cb),
+        crate::encoder::ctu::widen(frame.cr),
+    )
+}
+
+/// The owned `u8` planes of a wide frame whose samples are 8-bit.
+pub(crate) fn narrow_frame(frame: &YuvFrameWide<'_>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let n = |v: &[u16]| -> Vec<u8> { v.iter().map(|&s| s as u8).collect() };
+    (n(frame.y), n(frame.cb), n(frame.cr))
 }
 
 /// One frame's reconstruction (what a conforming decoder outputs).
@@ -257,6 +344,23 @@ pub struct EncodedPFrame {
     pub qp: i32,
 }
 
+/// [`EncodedPFrame`] at any sample format (the output of
+/// [`LowDelayPEncoder::encode_frame_wide`]).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EncodedWideFrame {
+    /// The Annex B access unit.
+    pub au: Vec<u8>,
+    /// `true` for an IDR access unit.
+    pub keyframe: bool,
+    /// The frame's reconstruction at the picture's depth.
+    pub recon: WideRecon,
+    /// The frame's CU mode-decision counters.
+    pub stats: FrameStats,
+    /// The `SliceQpY` this frame was coded at.
+    pub qp: i32,
+}
+
 /// The streaming low-delay encoder: one frame in, one access unit
 /// out. The first frame (and every `gop`-th frame when `gop > 0`)
 /// becomes a self-contained IDR access unit; every other frame is a
@@ -284,7 +388,11 @@ pub struct LowDelayPEncoder {
     poc: i32,
     /// The most recent reconstructions, newest first (up to two — the
     /// active references POC − 1 and POC − 2).
-    prevs: Vec<FrameRecon>,
+    prevs: Vec<WideRecon>,
+    /// The picture's chroma format and bit depths (8-bit 4:2:0 from
+    /// [`Self::new`]; any other layout from [`Self::new_fmt`], which
+    /// routes every picture through the quadtree coder).
+    fmt: SampleFmt,
     /// ABR rate controller: when set, it elects each frame's
     /// `SliceQpY` and the constructor `qp` is unused (pass it as
     /// [`RateControlCfg::initial_qp`] to seed the starting point).
@@ -325,6 +433,9 @@ pub struct LowDelayPEncoder {
     video_signal: Option<crate::encoder::intra::VideoSignal>,
     /// Parameter-set ids ([`Self::with_parameter_set_ids`]).
     ids: crate::encoder::intra::ParameterSetIds,
+    /// Signalled `(general_level_idc, general_tier_flag)`
+    /// ([`Self::with_level`]; `None` = derived from the dimensions).
+    level: Option<(u8, bool)>,
 }
 
 impl LowDelayPEncoder {
@@ -336,7 +447,7 @@ impl LowDelayPEncoder {
     /// # Errors
     /// [`IntraEncodeError`] on bad dimensions / QP.
     pub fn new(width: usize, height: usize, qp: i32, gop: usize) -> Result<Self, IntraEncodeError> {
-        if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(CTB) || !height.is_multiple_of(CTB) {
             return Err(IntraEncodeError::BadDimensions { width, height });
         }
         if !(0..=51).contains(&qp) {
@@ -352,6 +463,7 @@ impl LowDelayPEncoder {
             amp: false,
             poc: 0,
             prevs: Vec::new(),
+            fmt: SampleFmt::YUV420_8,
             rc: None,
             aq: 0,
             timing: None,
@@ -367,6 +479,7 @@ impl LowDelayPEncoder {
             conformance_window: None,
             video_signal: None,
             ids: crate::encoder::intra::ParameterSetIds::default(),
+            level: None,
         })
     }
 
@@ -375,6 +488,56 @@ impl LowDelayPEncoder {
     /// up to ±3 through §7.3.8.14 `cu_qp_delta`, tracking a shadow
     /// CABAC count of the picture's coded size against the
     /// controller's pro-rata frame budget. Composes with spatial AQ.
+    /// [`Self::new`] for any HEIC sample layout (`layout`: chroma
+    /// format + bit depth, 8..=12 bits): the pictures go through the
+    /// quadtree coder (`ctb` 64 unless [`Self::with_tree`] sets
+    /// another), the IDR through its wide intra entry, the P / B
+    /// slices through the same §8.5 machinery at the layout's depth
+    /// (§8.5.3.3.3 interpolation shifts, chroma motion vectors per
+    /// `SubWidthC` / `SubHeightC`, weighted prediction offsets per
+    /// `WpOffsetBdShift`) — the SPS carries the layout's Annex A
+    /// profile. `qp` is the `SliceQpY` in `−QpBdOffsetY ..= 51`.
+    /// Frames go in through [`Self::encode_frame_wide`].
+    ///
+    /// # Errors
+    /// [`IntraEncodeError::BadDimensions`] when a side is not a
+    /// multiple of 16 or the layout is deeper than 12 bits;
+    /// [`IntraEncodeError::BadQp`] when `qp` is outside the layout's
+    /// range.
+    pub fn new_fmt(
+        width: usize,
+        height: usize,
+        qp: i32,
+        gop: usize,
+        layout: crate::encoder::pcm::PcmLayout,
+    ) -> Result<Self, IntraEncodeError> {
+        let fmt = SampleFmt::from_layout(layout);
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(CTB)
+            || !height.is_multiple_of(CTB)
+            || layout.bit_depth > 12
+        {
+            return Err(IntraEncodeError::BadDimensions { width, height });
+        }
+        if !fmt.qp_range().contains(&qp) {
+            return Err(IntraEncodeError::BadQp(qp));
+        }
+        let mut enc = Self::new(width, height, qp.max(0), gop)?;
+        enc.qp = qp;
+        enc.fmt = fmt;
+        if !fmt.is_yuv420_8() {
+            enc.tree = crate::encoder::ctu::TreeCfg::new(64);
+        }
+        Ok(enc)
+    }
+
+    /// The picture's sample format.
+    #[must_use]
+    pub fn sample_layout(&self) -> crate::encoder::pcm::PcmLayout {
+        self.fmt.layout()
+    }
+
     #[must_use]
     pub fn with_ctu_rate_control(mut self, on: bool) -> Self {
         self.ctu_rc = on;
@@ -416,6 +579,33 @@ impl LowDelayPEncoder {
     pub fn with_parameter_set_ids(mut self, ids: crate::encoder::intra::ParameterSetIds) -> Self {
         self.ids = ids;
         self
+    }
+
+    /// Change the average-bitrate target of a rate-controlled stream
+    /// from the next coded picture on (no effect without
+    /// [`Self::with_rate_control`]; a signalled HRD schedule keeps its
+    /// configured rate).
+    pub fn set_bit_rate(&mut self, bits_per_second: u64) {
+        if let (Some(rc), Some(cfg)) = (&mut self.rc, &mut self.rc_cfg) {
+            cfg.bits_per_second = bits_per_second;
+            rc.set_bit_rate(bits_per_second, cfg.fps_num, cfg.fps_den);
+        }
+    }
+
+    /// Signal `general_level_idc` / `general_tier_flag` explicitly
+    /// (the caller vouches for the stream meeting that level; by
+    /// default the level is the smallest admitting the picture size,
+    /// Main tier).
+    #[must_use]
+    pub fn with_level(mut self, level_idc: u8, high_tier: bool) -> Self {
+        self.level = Some((level_idc, high_tier));
+        self
+    }
+
+    /// Code the next frame as an IDR access unit (a new coded video
+    /// sequence; the following frames reference only it).
+    pub fn force_keyframe(&mut self) {
+        self.poc = 0;
     }
 
     /// [`Self::with_threads`] on a constructed encoder.
@@ -607,7 +797,31 @@ impl LowDelayPEncoder {
         &mut self,
         frame: &YuvFrame<'_>,
     ) -> Result<EncodedPFrame, IntraEncodeError> {
-        let (cw, ch) = (self.width / 2, self.height / 2);
+        let (y, cb, cr) = widen_frame(frame);
+        let fmt = self.fmt;
+        let f = self.encode_frame_wide(&YuvFrameWide::new(&y, &cb, &cr))?;
+        Ok(EncodedPFrame {
+            au: f.au,
+            keyframe: f.keyframe,
+            recon: f.recon.narrow(fmt),
+            stats: f.stats,
+            qp: f.qp,
+        })
+    }
+
+    /// [`Self::encode_frame`] at the encoder's sample format
+    /// ([`Self::new_fmt`]): `u16` planes at the picture's depth,
+    /// chroma per its chroma format (empty for monochrome). An 8-bit
+    /// 4:2:0 encoder accepts 8-bit samples here too.
+    ///
+    /// # Errors
+    /// [`IntraEncodeError::PlaneSize`] on a plane of the wrong size;
+    /// otherwise as [`Self::encode_frame`].
+    pub fn encode_frame_wide(
+        &mut self,
+        frame: &YuvFrameWide<'_>,
+    ) -> Result<EncodedWideFrame, IntraEncodeError> {
+        let (cw, ch) = self.fmt.chroma_dims(self.width, self.height);
         for (plane, buf, expected) in [
             ("y", frame.y, self.width * self.height),
             ("cb", frame.cb, cw * ch),
@@ -714,7 +928,7 @@ impl LowDelayPEncoder {
         if self.gop > 0 && self.poc >= self.gop as i32 {
             self.poc = 0;
         }
-        Ok(EncodedPFrame {
+        Ok(EncodedWideFrame {
             au,
             keyframe,
             recon,
@@ -728,58 +942,87 @@ impl LowDelayPEncoder {
     #[allow(clippy::type_complexity)]
     fn code_frame_at(
         &self,
-        frame: &YuvFrame<'_>,
+        frame: &YuvFrameWide<'_>,
         idr_now: bool,
         qp: i32,
-    ) -> Result<(Vec<u8>, bool, FrameRecon, FrameStats), IntraEncodeError> {
+    ) -> Result<(Vec<u8>, bool, WideRecon, FrameStats), IntraEncodeError> {
         if idr_now {
             // sps_max_dec_pic_buffering_minus1 = 2: the current picture
             // plus the two short-term references the P/B slices keep.
-            let idr = encode_idr_intra_au_full(
-                frame.y,
-                frame.cb,
-                frame.cr,
-                self.width,
-                self.height,
-                qp,
-                &SpsCfg {
-                    // The current picture plus every short-term
-                    // reference the P / B slices keep.
-                    max_dec_pic_buffering_minus1: self.refs.max(2) as u32,
-                    max_num_reorder_pics: 0,
-                    min_cb_log2: if self.amp || self.tree.is_some() {
-                        3
-                    } else {
-                        4
+            let cfg = SpsCfg {
+                // The current picture plus every short-term
+                // reference the P / B slices keep.
+                max_dec_pic_buffering_minus1: self.refs.max(2) as u32,
+                max_num_reorder_pics: 0,
+                min_cb_log2: if self.amp || self.tree.is_some() {
+                    3
+                } else {
+                    4
+                },
+                amp: self.amp,
+                cu_qp_delta: self.aq > 0 || self.ctu_budget().is_some(),
+                timing: self.timing,
+                hrd: self.hrd.as_ref().map(|(signal, _)| *signal),
+                temporal_mvp: self.tmvp,
+                tree: self.tree,
+                threads: self.threads,
+                conformance_window: self.conformance_window,
+                still: false,
+                video_signal: self.video_signal,
+                ids: self.ids,
+                fmt: self.fmt,
+                chroma_qp_offset: 0,
+                level_idc: self.level.map(|(l, _)| l),
+                high_tier: self.level.is_some_and(|(_, t)| t),
+            };
+            // The 8-bit 4:2:0 picture keeps the historical entry (its
+            // streams are byte-pinned); every other layout codes
+            // through the quadtree coder's wide entry.
+            let mut recon = if self.fmt.is_yuv420_8() {
+                let (y, cb, cr) = narrow_frame(frame);
+                let idr = encode_idr_intra_au_full(
+                    &y,
+                    &cb,
+                    &cr,
+                    self.width,
+                    self.height,
+                    qp,
+                    &cfg,
+                    &self.filters,
+                    self.aq,
+                    self.ctu_budget(),
+                )?;
+                let mut r = WideRecon::from_narrow(idr.recon_y, idr.recon_cb, idr.recon_cr);
+                r.motion_field = None;
+                (idr.au, r)
+            } else {
+                let idr = crate::encoder::intra::encode_idr_intra_au_wide(
+                    [frame.y, frame.cb, frame.cr],
+                    self.width,
+                    self.height,
+                    qp,
+                    &cfg,
+                    &self.filters,
+                    self.aq,
+                    self.ctu_budget(),
+                )?;
+                (
+                    idr.au,
+                    WideRecon {
+                        y: idr.recon_y,
+                        cb: idr.recon_cb,
+                        cr: idr.recon_cr,
+                        motion_field: None,
+                        halfpel: std::sync::OnceLock::new(),
                     },
-                    amp: self.amp,
-                    cu_qp_delta: self.aq > 0 || self.ctu_budget().is_some(),
-                    timing: self.timing,
-                    hrd: self.hrd.as_ref().map(|(signal, _)| *signal),
-                    temporal_mvp: self.tmvp,
-                    tree: self.tree,
-                    threads: self.threads,
-                    conformance_window: self.conformance_window,
-                    still: false,
-                    video_signal: self.video_signal,
-                    ids: self.ids,
-                    fmt: crate::encoder::sample::SampleFmt::YUV420_8,
-                    chroma_qp_offset: 0,
-                },
-                &self.filters,
-                self.aq,
-                self.ctu_budget(),
-            )?;
+                )
+            };
+            // An IDR's motion field is all-intra.
+            recon.1.motion_field = Some(MotionField::new(self.width, self.height));
             Ok((
-                idr.au,
+                recon.0,
                 true,
-                FrameRecon {
-                    y: idr.recon_y,
-                    cb: idr.recon_cb,
-                    cr: idr.recon_cr,
-                    // An IDR's motion field is all-intra.
-                    motion_field: Some(MotionField::new(self.width, self.height)),
-                },
+                recon.1,
                 FrameStats {
                     intra: (self.width / CTB) * (self.height / CTB),
                     ..FrameStats::default()
@@ -789,7 +1032,7 @@ impl LowDelayPEncoder {
             // The active references: RefPicListX[i] = the
             // reconstruction of POC − 1 − i (newest first, up to two),
             // and a low-delay B slice holds the same set on both lists.
-            let l0: Vec<(i32, &FrameRecon)> = self
+            let l0: Vec<(i32, &WideRecon)> = self
                 .prevs
                 .iter()
                 .take(self.refs)
@@ -821,6 +1064,7 @@ impl LowDelayPEncoder {
                 },
                 ctu_rc: self.ctu_budget(),
                 threads: self.threads,
+                fmt: self.fmt,
             };
             let (rbsp, recon, stats) = encode_inter_slice(frame, &spec, self.width, self.height);
             Ok((annexb(&[nal_unit(1, 0, 0, &rbsp)]), false, recon, stats))
@@ -895,9 +1139,9 @@ pub(crate) struct SliceSpec<'a> {
     /// Positive RPS entries closest-first: `(entry POC − poc, used)`.
     pub rps_pos: Vec<(u32, bool)>,
     /// `RefPicList0`: active references, `(POC, reconstruction)`.
-    pub l0: Vec<(i32, &'a FrameRecon)>,
+    pub l0: Vec<(i32, &'a WideRecon)>,
     /// `RefPicList1` (B slices; empty on P slices).
-    pub l1: Vec<(i32, &'a FrameRecon)>,
+    pub l1: Vec<(i32, &'a WideRecon)>,
     /// The stream's §8.7 in-loop filter configuration.
     pub lf: &'a LoopFilterCfg,
     /// Stream geometry: `log2CbSize > MinCbLog2SizeY` (MinCb 8, one
@@ -924,6 +1168,9 @@ pub(crate) struct SliceSpec<'a> {
     pub ctu_rc: Option<u64>,
     /// Pass-1 worker budget (tiles decided in parallel; 1 = serial).
     pub threads: usize,
+    /// The picture's chroma format and bit depths (every reference
+    /// and the source share it).
+    pub fmt: SampleFmt,
 }
 
 /// The §7.3.6.1 temporal-MVP fields of one P / B slice.
@@ -960,8 +1207,8 @@ pub(crate) fn write_inter_slice_header(
     w.ue(u32::from(!spec.b_slice)); // slice_type (0 = B, 1 = P)
     w.put_bits((spec.poc & 0xFF) as u32, 8); // slice_pic_order_cnt_lsb
     w.put_bit(0); // short_term_ref_pic_set_sps_flag
-                  // st_ref_pic_set( 0 ) — idx 0 has no
-                  // inter_ref_pic_set_prediction_flag (§7.3.7).
+    // st_ref_pic_set( 0 ) — idx 0 has no
+    // inter_ref_pic_set_prediction_flag (§7.3.7).
     w.ue(spec.rps_neg.len() as u32); // num_negative_pics
     w.ue(spec.rps_pos.len() as u32); // num_positive_pics
     let mut prev = 0u32;
@@ -1098,8 +1345,40 @@ pub(crate) fn extract<S: crate::encoder::sample::Sample>(
 
 /// Store an `n`x`n` block back into `plane` at `(x0, y0)`.
 pub(crate) fn store<S: Copy>(plane: &mut [S], pw: usize, x0: usize, y0: usize, n: usize, s: &[S]) {
-    for j in 0..n {
-        plane[(y0 + j) * pw + x0..(y0 + j) * pw + x0 + n].copy_from_slice(&s[j * n..(j + 1) * n]);
+    store_rect(plane, pw, x0, y0, n, n, s);
+}
+
+/// Extract a `w`x`h` block of `plane` (row stride `pw`) at `(x0, y0)`
+/// as `i32` samples.
+pub(crate) fn extract_rect<S: crate::encoder::sample::Sample>(
+    plane: &[S],
+    pw: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> Vec<i32> {
+    let mut out = Vec::with_capacity(w * h);
+    for j in 0..h {
+        for i in 0..w {
+            out.push(plane[(y0 + j) * pw + x0 + i].to_i32());
+        }
+    }
+    out
+}
+
+/// Store a `w`x`h` block back into `plane` at `(x0, y0)`.
+pub(crate) fn store_rect<S: Copy>(
+    plane: &mut [S],
+    pw: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    s: &[S],
+) {
+    for j in 0..h {
+        plane[(y0 + j) * pw + x0..(y0 + j) * pw + x0 + w].copy_from_slice(&s[j * w..(j + 1) * w]);
     }
 }
 
@@ -1155,7 +1434,7 @@ pub(crate) fn merge_pu(merge_idx: usize) -> PredictionUnit {
 /// An AMVP PU carrying the given per-list signalling groups (the
 /// §7.3.8.6 fields the §8.5.3.2 derivation reads). At least one list
 /// must be used; `inter_pred_idc` follows from which are.
-fn amvp_pu(l0: Option<AmvpGroup>, l1: Option<AmvpGroup>) -> PredictionUnit {
+pub(crate) fn amvp_pu(l0: Option<AmvpGroup>, l1: Option<AmvpGroup>) -> PredictionUnit {
     let comp = |v: i32| MvdComponent {
         greater0_flag: u8::from(v != 0),
         greater1_flag: None,
@@ -1184,7 +1463,7 @@ fn amvp_pu(l0: Option<AmvpGroup>, l1: Option<AmvpGroup>) -> PredictionUnit {
 
 /// A single-list [`amvp_pu`] probe (zero or explicit mvd) for the
 /// §8.5.3.2.6 predictor derivation and the ME resolution step.
-fn amvp_pu_list(list: usize, ref_idx: u8, mvd: Mv, mvp_flag: u8) -> PredictionUnit {
+pub(crate) fn amvp_pu_list(list: usize, ref_idx: u8, mvd: Mv, mvp_flag: u8) -> PredictionUnit {
     let g = Some(AmvpGroup {
         ref_idx,
         mvd,
@@ -1200,12 +1479,12 @@ fn amvp_pu_list(list: usize, ref_idx: u8, mvd: Mv, mvp_flag: u8) -> PredictionUn
 /// Select the plane set a list prediction reads: the used list's
 /// `refs[refIdxLX]`, or (for an unused list, whose planes are never
 /// read) any legal plane set from either list.
-fn pick_ref<'r>(
-    refs: &'r [RefPlanes],
-    other: &'r [RefPlanes],
+fn pick_ref<'r, 'p>(
+    refs: &'r [RefPlanes<'p>],
+    other: &'r [RefPlanes<'p>],
     pred_flag: bool,
     ref_idx: i32,
-) -> &'r RefPlanes {
+) -> &'r RefPlanes<'p> {
     if pred_flag {
         &refs[ref_idx.max(0) as usize]
     } else {
@@ -1222,8 +1501,8 @@ fn pick_ref<'r>(
 /// search runs luma-only).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict_block(
-    refs_l0: &[RefPlanes],
-    refs_l1: &[RefPlanes],
+    refs_l0: &[RefPlanes<'_>],
+    refs_l1: &[RefPlanes<'_>],
     x0: usize,
     y0: usize,
     w: usize,
@@ -1239,8 +1518,8 @@ pub(crate) fn predict_block(
 /// combine).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict_block_wp(
-    refs_l0: &[RefPlanes],
-    refs_l1: &[RefPlanes],
+    refs_l0: &[RefPlanes<'_>],
+    refs_l1: &[RefPlanes<'_>],
     x0: usize,
     y0: usize,
     w: usize,
@@ -1249,16 +1528,14 @@ pub(crate) fn predict_block_wp(
     chroma: bool,
     wp: Option<&SliceWpTables>,
 ) -> InterPrediction {
-    fn list(refp: &RefPlanes, pred_flag: bool, mv: Mv, chroma: bool) -> ListPrediction<'_> {
-        let luma = RefPlane::new(&refp.y, refp.width, refp.height).expect("legal ref plane");
-        let (cb, cr) = if chroma {
+    fn list<'r>(refp: &RefPlanes<'r>, pred_flag: bool, mv: Mv, chroma: bool) -> ListPrediction<'r> {
+        let luma = RefPlane::new(refp.y, refp.width, refp.height).expect("legal ref plane");
+        let (sub_w, sub_h) = refp.fmt.sub_wh();
+        let (cw, ch) = refp.fmt.chroma_dims(refp.width, refp.height);
+        let (cb, cr) = if chroma && refp.fmt.has_chroma() {
             (
-                Some(
-                    RefPlane::new(&refp.cb, refp.width / 2, refp.height / 2).expect("legal plane"),
-                ),
-                Some(
-                    RefPlane::new(&refp.cr, refp.width / 2, refp.height / 2).expect("legal plane"),
-                ),
+                Some(RefPlane::new(refp.cb, cw, ch).expect("legal plane")),
+                Some(RefPlane::new(refp.cr, cw, ch).expect("legal plane")),
             )
         } else {
             (None, None)
@@ -1269,8 +1546,10 @@ pub(crate) fn predict_block_wp(
             cb,
             cr,
             mv_l: mv,
-            // §8.5.3.2.10: 4:2:0 chroma MV = luma MV (eighth-pel units).
-            mv_c: derive_chroma_mv(mv, 2, 2),
+            // §8.5.3.2.10: mvCLX = mvLX * 2 / SubWidthC, * 2 / SubHeightC
+            // (eighth-sample chroma units: identity at 4:2:0, doubled
+            // on the full-resolution axes of 4:2:2 / 4:4:4).
+            mv_c: derive_chroma_mv(mv, sub_w as i32, sub_h as i32),
         }
     }
     let l0 = list(
@@ -1285,14 +1564,15 @@ pub(crate) fn predict_block_wp(
         motion.mv_l1,
         chroma,
     );
+    let fmt = pick_ref(refs_l0, refs_l1, motion.pred_flag_l0, motion.ref_idx_l0).fmt;
     let geom = InterPredGeometry {
         x_pb: x0 as i32,
         y_pb: y0 as i32,
         n_pb_w: w,
         n_pb_h: h,
-        chroma_array_type: if chroma { 1 } else { 0 },
-        bit_depth_luma: BIT_DEPTH,
-        bit_depth_chroma: BIT_DEPTH,
+        chroma_array_type: if chroma { fmt.chroma_format_idc } else { 0 },
+        bit_depth_luma: fmt.bit_depth_luma,
+        bit_depth_chroma: fmt.bit_depth_chroma,
     };
     let weights = wp.map(|t| t.resolve_pu(motion));
     predict_inter_pu_weighted(&l0, &l1, &geom, weights.as_ref()).expect("legal prediction geometry")
@@ -1338,12 +1618,46 @@ fn uni_l0(mv: Mv) -> PuMotion {
 
 /// The previous frame's reconstruction as `i32` planes (the
 /// §8.5.3.3.3 interpolation input).
-pub(crate) struct RefPlanes {
-    pub(crate) y: Vec<u16>,
-    pub(crate) cb: Vec<u16>,
-    pub(crate) cr: Vec<u16>,
+pub(crate) struct RefPlanes<'a> {
+    /// The reconstruction's lazily built half-sample planes (`None`
+    /// for derived planes such as weighted-prediction luma copies).
+    pub(crate) halfpel:
+        Option<&'a std::sync::OnceLock<std::sync::Arc<crate::encoder::ctu::HalfPel>>>,
+    pub(crate) y: &'a [u16],
+    pub(crate) cb: &'a [u16],
+    pub(crate) cr: &'a [u16],
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// The picture's chroma format / bit depths (chroma plane
+    /// geometry, interpolation shifts, chroma motion-vector scaling).
+    pub(crate) fmt: SampleFmt,
+}
+
+/// Borrow the planes of a reference list's reconstructions.
+pub(crate) fn ref_planes<'r>(
+    list: &[(i32, &'r WideRecon)],
+    width: usize,
+    height: usize,
+    fmt: SampleFmt,
+) -> Vec<RefPlanes<'r>> {
+    list.iter()
+        .map(|&(_, rec)| RefPlanes::of(rec, width, height, fmt))
+        .collect()
+}
+
+impl<'a> RefPlanes<'a> {
+    /// Borrow a reconstruction's planes.
+    pub(crate) fn of(rec: &'a WideRecon, width: usize, height: usize, fmt: SampleFmt) -> Self {
+        Self {
+            halfpel: Some(&rec.halfpel),
+            y: &rec.y,
+            cb: &rec.cb,
+            cr: &rec.cr,
+            width,
+            height,
+            fmt,
+        }
+    }
 }
 
 /// Luma SAD between a prediction and the source block.
@@ -1376,11 +1690,7 @@ pub(crate) fn levels_rate(levels: &[i32]) -> u64 {
         .filter(|&&l| l != 0)
         .map(|&l| 3 + 2 * u64::from(32 - l.unsigned_abs().leading_zeros()))
         .sum();
-    if bits == 0 {
-        1
-    } else {
-        bits + 8
-    }
+    if bits == 0 { 1 } else { bits + 8 }
 }
 
 /// Transform-code the three components of a CTB against `pred`,
@@ -1415,12 +1725,27 @@ fn pred_recon(pred: &InterPrediction, src: &[Vec<i32>; 3]) -> ([Vec<u8>; 3], u64
     (recon, dist)
 }
 
+/// The `w` samples of a plane row at columns `bx .. bx + w`, columns
+/// outside the row clamped to its ends (the eq. 8-228 edge extension
+/// at full-sample positions): the row itself when the run lies inside
+/// it, else a copy in `buf`.
+fn clamped_run<'a>(row: &'a [u16], bx: i32, w: usize, buf: &'a mut [u16; 64]) -> &'a [u16] {
+    if bx >= 0 && bx as usize + w <= row.len() {
+        return &row[bx as usize..bx as usize + w];
+    }
+    let last = row.len() as i32 - 1;
+    for (i, d) in buf[..w].iter_mut().enumerate() {
+        *d = row[(bx + i as i32).clamp(0, last) as usize];
+    }
+    &buf[..w]
+}
+
 /// Greedy integer-pel motion search on luma SAD: seeds, then a
 /// small-diamond descent (capped). Returns the best full-pel MV in
 /// luma samples.
 #[allow(clippy::too_many_arguments)]
 fn integer_me(
-    refp: &RefPlanes,
+    refp: &RefPlanes<'_>,
     src_y: &[i32],
     x0: usize,
     y0: usize,
@@ -1430,18 +1755,27 @@ fn integer_me(
     lambda_me: u64,
     mvp_q: &[Mv],
 ) -> [i32; 2] {
-    // Full-pel prediction == direct (clamped) reference samples.
+    // Full-pel prediction == direct (clamped) reference samples, read
+    // a row at a time (at most 64 * 64 differences of 16-bit samples:
+    // the sum fits `u32`).
+    let (rw, rh) = (refp.width as i32, refp.height as i32);
+    let ref_row = |mx: i32, my: i32, j: usize| -> (usize, i32) {
+        let ry = (y0 as i32 + j as i32 + my).clamp(0, rh - 1) as usize;
+        (ry * refp.width, x0 as i32 + mx)
+    };
     let sad_at = |mx: i32, my: i32| -> u64 {
-        let mut acc = 0u64;
-        for j in 0..h {
-            for i in 0..w {
-                let rx = (x0 as i32 + i as i32 + mx).clamp(0, refp.width as i32 - 1);
-                let ry = (y0 as i32 + j as i32 + my).clamp(0, refp.height as i32 - 1);
-                let r = i32::from(refp.y[ry as usize * refp.width + rx as usize]);
-                acc += u64::from(r.abs_diff(src_y[j * w + i]));
-            }
+        let mut acc = 0u32;
+        let mut buf = [0u16; 64];
+        for (j, srow) in src_y.chunks_exact(w).take(h).enumerate() {
+            let (o, bx) = ref_row(mx, my, j);
+            let row = clamped_run(&refp.y[o..o + refp.width], bx, w, &mut buf);
+            acc += row
+                .iter()
+                .zip(srow)
+                .map(|(&r, &s)| i32::from(r).abs_diff(s))
+                .sum::<u32>();
         }
-        acc
+        u64::from(acc)
     };
     // Motion-cost proxy at full-pel: cheapest mvd against either MVP.
     let mv_cost = |mx: i32, my: i32| -> u64 {
@@ -1519,46 +1853,158 @@ fn integer_me(
     // minimum on a periodic texture is always visited; its winner is
     // refined the same way and the cheaper final result is kept.
     let sub = usize::from(w * h >= 256) + 1;
-    let sad_sub = |mx: i32, my: i32| -> u64 {
-        let mut acc = 0u64;
-        for j in (0..h).step_by(sub) {
-            for i in (0..w).step_by(sub) {
-                let rx = (x0 as i32 + i as i32 + mx).clamp(0, refp.width as i32 - 1);
-                let ry = (y0 as i32 + j as i32 + my).clamp(0, refp.height as i32 - 1);
-                let r = i32::from(refp.y[ry as usize * refp.width + rx as usize]);
-                acc += u64::from(r.abs_diff(src_y[j * w + i]));
+    // Every scan position reads the reference on one lattice (the grid
+    // step is a multiple of the sampling step): the source samples and
+    // the edge-clamped reference window around the block are gathered
+    // once, `sub` apart, and each position is then a dense block SAD
+    // inside the window.
+    let (sw_, sh_) = (w.div_ceil(sub), h.div_ceil(sub));
+    let reach = (2 * ME_GRID_RADIUS) as usize / sub;
+    let (win_w, win_h) = (sw_ + reach, sh_ + reach);
+    let mut src_sub = [0u16; 32 * 32];
+    for (j, drow) in src_sub.chunks_exact_mut(sw_).take(sh_).enumerate() {
+        for (i, d) in drow.iter_mut().enumerate() {
+            *d = src_y[j * sub * w + i * sub] as u16;
+        }
+    }
+    let mut window = [0u16; 64 * 64];
+    assert!(win_w * win_h <= window.len(), "scan window holds the block");
+    for (r, wrow) in window.chunks_exact_mut(win_w).take(win_h).enumerate() {
+        let ry = (y0 as i32 - ME_GRID_RADIUS + (r * sub) as i32).clamp(0, rh - 1) as usize;
+        let row = &refp.y[ry * refp.width..(ry + 1) * refp.width];
+        for (c, d) in wrow.iter_mut().enumerate() {
+            let rx = (x0 as i32 - ME_GRID_RADIUS + (c * sub) as i32).clamp(0, rw - 1);
+            *d = row[rx as usize];
+        }
+    }
+    // The scan keeps the first position of minimal cost, so a position
+    // is settled as soon as its running cost reaches the best so far:
+    // the row sums only grow. `below` is the cost to stay under
+    // (`None`: no best yet); `None` back means "not better".
+    let sad_sub = |mx: i32, my: i32, motion: u64, below: Option<u64>| -> Option<u64> {
+        let (cx, cy) = (
+            (mx + ME_GRID_RADIUS) as usize / sub,
+            (my + ME_GRID_RADIUS) as usize / sub,
+        );
+        let scale = (sub * sub) as u64;
+        let mut acc = 0u32;
+        for (j, srow) in src_sub.chunks_exact(sw_).take(sh_).enumerate() {
+            let o = (cy + j) * win_w + cx;
+            acc += window[o..o + sw_]
+                .iter()
+                .zip(srow)
+                .map(|(&r, &s)| u32::from(r.abs_diff(s)))
+                .sum::<u32>();
+            if below.is_some_and(|b| u64::from(acc) * scale + motion >= b) {
+                return None;
             }
         }
-        acc * (sub * sub) as u64
+        Some(u64::from(acc) * scale + motion)
+    };
+    // The motion cost of a scan position is separable per predictor:
+    // the two components' bins, tabulated along each axis.
+    const GRID_N: usize = ME_GRID_RADIUS as usize + 1;
+    let axis_bits = |p: &Mv, c: usize| -> [u64; GRID_N] {
+        core::array::from_fn(|k| mvd_component_bits((2 * k as i32 - ME_GRID_RADIUS) * 4 - p[c]))
+    };
+    let tables: Option<[([u64; GRID_N], [u64; GRID_N]); 2]> = match mvp_q {
+        [a, b] => Some([
+            (axis_bits(a, 0), axis_bits(a, 1)),
+            (axis_bits(b, 0), axis_bits(b, 1)),
+        ]),
+        _ => None,
     };
     let mut grid: Option<([i32; 2], u64)> = None;
-    let mut gy = -ME_GRID_RADIUS;
-    while gy <= ME_GRID_RADIUS {
-        let mut gx = -ME_GRID_RADIUS;
-        while gx <= ME_GRID_RADIUS {
-            let c = sad_sub(gx, gy) + mv_cost(gx, gy);
-            let better = match grid {
-                Some((_, bc)) => c < bc,
-                None => true,
+    for ky in 0..GRID_N {
+        let gy = 2 * ky as i32 - ME_GRID_RADIUS;
+        for kx in 0..GRID_N {
+            let gx = 2 * kx as i32 - ME_GRID_RADIUS;
+            let motion = match &tables {
+                Some([(ax, ay), (bx, by)]) => (ax[kx] + ay[ky]).min(bx[kx] + by[ky]) * lambda_me,
+                None => mv_cost(gx, gy),
             };
-            if better {
+            if let Some(c) = sad_sub(gx, gy, motion, grid.map(|(_, bc)| bc)) {
                 grid = Some(([gx, gy], c));
             }
-            gx += 2;
         }
-        gy += 2;
     }
     match grid {
         Some((g, _)) if g != best_a => {
             let (best_b, cost_b) = refine(g, sad_at(g[0], g[1]) + mv_cost(g[0], g[1]));
-            if cost_b < cost_a {
-                best_b
-            } else {
-                best_a
-            }
+            if cost_b < cost_a { best_b } else { best_a }
         }
         _ => best_a,
     }
+}
+
+/// SAD of the luma block a uni-predicted PU at quarter-sample `mv`
+/// gets from `refp` — the §8.5.3.3.3.2 interpolation and the eq. 8-262
+/// default rounding, i.e. [`predict_block`]'s luma for that motion —
+/// against `src_y`, without building the prediction on the heap.
+fn luma_sad_at(
+    refp: &RefPlanes<'_>,
+    src_y: &[i32],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+) -> u64 {
+    let bit_depth = refp.fmt.bit_depth_luma;
+    if !crate::inter_pred::mid_fits_16(bit_depth) || w * h > 64 * 64 {
+        let one = std::slice::from_ref(refp);
+        let pred = predict_block(one, one, x0, y0, w, h, &uni_l0(mv), false);
+        return sad(&pred.luma, src_y);
+    }
+    // The intermediate array on the stack, sized for the block.
+    match w * h {
+        0..=256 => luma_sad_mid::<256>(refp, src_y, x0, y0, w, h, mv),
+        257..=1024 => luma_sad_mid::<1024>(refp, src_y, x0, y0, w, h, mv),
+        _ => luma_sad_mid::<4096>(refp, src_y, x0, y0, w, h, mv),
+    }
+}
+
+/// [`luma_sad_at`] over an `NN`-sample intermediate array (`NN >= w *
+/// h`, a picture of at most 12 bits).
+fn luma_sad_mid<const NN: usize>(
+    refp: &RefPlanes<'_>,
+    src_y: &[i32],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    mv: Mv,
+) -> u64 {
+    use crate::inter_pred::{MID_BIAS, interp_luma_into16};
+    let bit_depth = refp.fmt.bit_depth_luma;
+    let plane = RefPlane::new(refp.y, refp.width, refp.height).expect("legal ref plane");
+    let mut mid = [0i16; NN];
+    let mid = &mut mid[..w * h];
+    interp_luma_into16(
+        &plane,
+        x0 as i32 + (mv[0] >> 2),
+        y0 as i32 + (mv[1] >> 2),
+        mv[0] & 3,
+        mv[1] & 3,
+        w,
+        h,
+        bit_depth,
+        mid,
+    );
+    // Eq. 8-262 on the biased 16-bit intermediate.
+    let shift1 = 14 - i32::from(bit_depth);
+    let offset1 = (1i32 << (shift1 - 1)) + MID_BIAS;
+    let max = (1i32 << bit_depth) - 1;
+    let acc: u32 = mid
+        .iter()
+        .zip(src_y)
+        .map(|(&p, &s)| {
+            ((i32::from(p) + offset1) >> shift1)
+                .clamp(0, max)
+                .abs_diff(s)
+        })
+        .sum();
+    u64::from(acc)
 }
 
 /// Half- then quarter-pel refinement around `best` (quarter-pel
@@ -1576,14 +2022,12 @@ fn fractional_me(
     mvp_q: &[Mv],
 ) -> Mv {
     let cost_at = |mv: Mv| -> u64 {
-        let one = std::slice::from_ref(refp);
-        let pred = predict_block(one, one, x0, y0, w, h, &uni_l0(mv), false);
         let mv_rate = mvp_q
             .iter()
             .map(|p| mvd_bits([mv[0] - p[0], mv[1] - p[1]]))
             .min()
             .unwrap_or(0);
-        sad(&pred.luma, src_y) + lambda_me * mv_rate
+        luma_sad_at(refp, src_y, x0, y0, w, h, mv) + lambda_me * mv_rate
     };
     let mut best = start;
     let mut best_cost = cost_at(best);
@@ -1616,12 +2060,12 @@ fn fractional_me(
 
 /// Inputs shared by every per-PU decision of one slice.
 pub(crate) struct PuChooseCtx<'a> {
-    pub(crate) refs_l0: &'a [RefPlanes],
-    pub(crate) refs_l1: &'a [RefPlanes],
+    pub(crate) refs_l0: &'a [RefPlanes<'a>],
+    pub(crate) refs_l1: &'a [RefPlanes<'a>],
     /// The motion-search reference planes (the luma-weighted copies
     /// under explicit weighted prediction; else `refs_lX`).
-    pub(crate) me_refs_l0: &'a [RefPlanes],
-    pub(crate) me_refs_l1: &'a [RefPlanes],
+    pub(crate) me_refs_l0: &'a [RefPlanes<'a>],
+    pub(crate) me_refs_l1: &'a [RefPlanes<'a>],
     /// The slice's explicit weighted-prediction tables, when the PPS
     /// enables them.
     pub(crate) wp: Option<&'a SliceWpTables>,
@@ -2047,14 +2491,44 @@ pub(crate) fn encode_ref_idx(
 /// reconstruction, and its CU mode-decision counters.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn encode_inter_slice(
+    frame: &YuvFrameWide<'_>,
+    spec: &SliceSpec<'_>,
+    width: usize,
+    height: usize,
+) -> (Vec<u8>, WideRecon, FrameStats) {
+    if spec.tree.is_some() {
+        return crate::encoder::ctu::encode_inter_slice_tree(frame, spec, width, height);
+    }
+    // The historical one-CU-per-CTB coder is 8-bit 4:2:0 (its streams
+    // are byte-pinned): narrow the frame in, widen the recon out.
+    debug_assert!(
+        spec.fmt.is_yuv420_8(),
+        "deep layouts route through the quadtree coder"
+    );
+    let (y, cb, cr) = narrow_frame(frame);
+    let (rbsp, recon, stats) = encode_inter_slice_legacy(
+        &YuvFrame {
+            y: &y,
+            cb: &cb,
+            cr: &cr,
+        },
+        spec,
+        width,
+        height,
+    );
+    let mut wide = WideRecon::from_narrow(recon.y, recon.cb, recon.cr);
+    wide.motion_field = recon.motion_field;
+    (rbsp, wide, stats)
+}
+
+/// The fixed-geometry (`CtbSizeY == MinCbSizeY == 16`, one CU per
+/// CTB) 8-bit 4:2:0 inter coder.
+fn encode_inter_slice_legacy(
     frame: &YuvFrame<'_>,
     spec: &SliceSpec<'_>,
     width: usize,
     height: usize,
 ) -> (Vec<u8>, FrameRecon, FrameStats) {
-    if spec.tree.is_some() {
-        return crate::encoder::ctu::encode_inter_slice_tree(frame, spec, width, height);
-    }
     let (poc, qp, b_slice, lf) = (spec.poc, spec.qp, spec.b_slice, spec.lf);
     let (cw, ch) = (width / 2, height / 2);
     let ctbs_x = width / CTB;
@@ -2067,20 +2541,8 @@ pub(crate) fn encode_inter_slice(
     // at `spec.aq == 0`); signalled through cu_qp_delta.
     let aq_deltas = crate::encoder::aq::ctb_aq_deltas(frame.y, width, height, spec.aq, CTB);
 
-    let to_u16 = |p: &[u8]| -> Vec<u16> { p.iter().map(|&v| u16::from(v)).collect() };
-    let to_planes = |list: &[(i32, &FrameRecon)]| -> Vec<RefPlanes> {
-        list.iter()
-            .map(|&(_, rec)| RefPlanes {
-                y: to_u16(&rec.y),
-                cb: to_u16(&rec.cb),
-                cr: to_u16(&rec.cr),
-                width,
-                height,
-            })
-            .collect()
-    };
-    let refs_l0: Vec<RefPlanes> = to_planes(&spec.l0);
-    let refs_l1: Vec<RefPlanes> = to_planes(&spec.l1);
+    let refs_l0: Vec<RefPlanes<'_>> = ref_planes(&spec.l0, width, height, spec.fmt);
+    let refs_l1: Vec<RefPlanes<'_>> = ref_planes(&spec.l1, width, height, spec.fmt);
     let l0_pocs: Vec<i32> = spec.l0.iter().map(|&(p, _)| p).collect();
     let l1_pocs: Vec<i32> = spec.l1.iter().map(|&(p, _)| p).collect();
     let n_l0 = l0_pocs.len() as i32;
@@ -2117,13 +2579,7 @@ pub(crate) fn encode_inter_slice(
     .expect("legal single-tile geometry");
 
     // §8.5.3.2 reference resolvers over the spec's explicit lists.
-    let list_pocs = |list: usize| -> &Vec<i32> {
-        if list == 0 {
-            &l0_pocs
-        } else {
-            &l1_pocs
-        }
-    };
+    let list_pocs = |list: usize| -> &Vec<i32> { if list == 0 { &l0_pocs } else { &l1_pocs } };
     let ref_poc = |list: usize, ref_idx: i32| -> i32 {
         usize::try_from(ref_idx)
             .ok()
@@ -2738,6 +3194,7 @@ pub(crate) fn encode_inter_slice(
                 ctb_log2: 4,
                 tree: None,
                 tile_ids: None,
+                deblock_sweep: true,
             },
             lf,
         );

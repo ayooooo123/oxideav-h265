@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oxideav_h265::decode_annexb_sequence;
+use oxideav_h265::{DecodedFrame, SequenceDecoder, decode_annexb_sequence};
 
 /// RFC 1321 MD5 (self-contained; digest comparison only).
 mod md5 {
@@ -45,7 +45,7 @@ mod md5 {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_le_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut m = [0u32; 16];
             for (i, w) in m.iter_mut().enumerate() {
                 *w = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -79,7 +79,8 @@ mod md5 {
     }
 }
 
-/// The streams pinned byte-exact (rounds 437 + 441 + 444). `branch/stem` form.
+/// The streams pinned byte-exact (rounds 437 + 441 + 444: the RExt
+/// branch; round 487: the SCC branch). `branch/stem` form.
 const EXPECTED_PASS: &[&str] = &[
     "RExt/ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2",
     "RExt/Bitdepth_A_RExt_Sony_1",
@@ -127,6 +128,21 @@ const EXPECTED_PASS: &[&str] = &[
     "RExt/WPP_AND_TILE_AND_CABAC_EXT_PREC_1_HIGH_TP_444_14BIT_RExt_Apple_2",
     "RExt/WPP_AND_TILE_HIGH_TP_444_8BIT_RExt_Apple_2",
     "RExt/WPP_HIGH_TP_444_8BIT_RExt_Apple_2",
+    "SCC/Bipred_8by8_A_Qualcomm_2",
+    "SCC/DPB_Loop_Filters_A_MediaTek_2",
+    "SCC/Delta_QP_Chroma_QP_Offsets_A_Qualcomm_2",
+    "SCC/HT_A_SCC_Apple_2",
+    "SCC/HT_B_SCC_Apple_3",
+    "SCC/HT_C_SCC_Apple_3",
+    "SCC/IBF_Disabled_A_MediaTek_2",
+    "SCC/IBF_Disabled_B_MediaTek_2",
+    "SCC/MVRESIDC_A_MS_2",
+    "SCC/MVRESIDC_B_MS_2",
+    "SCC/MVRESIDC_C_MS_3",
+    "SCC/PPI_A_InterDigital_2",
+    "SCC/PPI_B_InterDigital_2",
+    "SCC/Slice_ACT_QP_Offsets_A_Qualcomm_2",
+    "SCC/Zero_and_One_Palette_Size_A_Canon_2",
 ];
 
 fn conformance_dir() -> Option<PathBuf> {
@@ -182,16 +198,28 @@ fn stream_is_byte_exact(dir: &Path, spec: &str) -> bool {
     let frames = decode_annexb_sequence(&data).unwrap_or_else(|e| panic!("{spec}: decode: {e}"));
     let mut out8 = Vec::new();
     let mut out16 = Vec::new();
+    // The planes in (Cr, Y, Cb) order: a stream coding G, B, R planes
+    // publishes the digest of its output written as R, G, B
+    // (`Slice_ACT_QP_Offsets_A`, per its description file).
+    let mut out8_rgb = Vec::new();
     let mut all8 = true;
     for f in &frames {
         if let Some(p) = f.picture.to_planar_u8() {
+            let luma = f.picture.width_luma() * f.picture.height_luma();
+            if p.len() == 3 * luma {
+                out8_rgb.extend_from_slice(&p[2 * luma..]);
+                out8_rgb.extend_from_slice(&p[..2 * luma]);
+            }
             out8.extend(p);
         } else {
             all8 = false;
         }
         out16.extend(f.picture.to_planar_le16());
     }
-    (all8 && digests.contains(&md5::hex(&out8))) || digests.contains(&md5::hex(&out16))
+    (all8
+        && (digests.contains(&md5::hex(&out8))
+            || (out8_rgb.len() == out8.len() && digests.contains(&md5::hex(&out8_rgb)))))
+        || digests.contains(&md5::hex(&out16))
 }
 
 /// Every stream in [`EXPECTED_PASS`] decodes byte-exact to a digest
@@ -232,4 +260,69 @@ fn official_conformance_streams_decode_byte_exact() {
         failed.is_empty(),
         "official conformance regressions: {failed:?}"
     );
+}
+
+/// Decode a whole stream through `SequenceDecoder` under a thread
+/// budget.
+fn decode_threaded(data: &[u8], threads: usize) -> Result<Vec<DecodedFrame>, String> {
+    let mut dec = SequenceDecoder::new();
+    dec.set_threads(threads);
+    dec.push_annexb(data).map_err(|e| e.to_string())?;
+    dec.finish().map_err(|e| e.to_string())
+}
+
+/// Every staged RExt / SCC stream the serial decoder decodes decodes
+/// to the same frames (order, POC, samples) under thread budgets 2 / 4
+/// / 8 — frame threading, plus the WPP / tile paths a flush takes.
+/// The serial decode is the reference (an SCC stream that
+/// self-references runs its in-loop filters after the whole picture). Skipped when the corpus
+/// is not staged; a debug build checks the small streams only.
+#[test]
+fn staged_conformance_streams_decode_identically_under_any_budget() {
+    let Some(dir) = conformance_dir() else {
+        eprintln!("conformance corpus not staged; skipping");
+        return;
+    };
+    let mut checked = 0usize;
+    for branch in ["RExt", "SCC"] {
+        let Ok(rd) = std::fs::read_dir(dir.join(branch)) else {
+            continue;
+        };
+        let mut streams: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("bit" | "bin")))
+            .collect();
+        streams.sort();
+        for path in streams {
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if cfg!(debug_assertions) && len > 200_000 {
+                continue;
+            }
+            let data = std::fs::read(&path).expect("read bitstream");
+            let Ok(serial) = decode_threaded(&data, 1) else {
+                continue;
+            };
+            for threads in [2usize, 4, 8] {
+                let threaded = decode_threaded(&data, threads)
+                    .unwrap_or_else(|e| panic!("{}: {threads} threads: {e}", path.display()));
+                assert_eq!(
+                    serial.len(),
+                    threaded.len(),
+                    "{}: frame count at {threads} threads",
+                    path.display()
+                );
+                for (i, (a, b)) in serial.iter().zip(&threaded).enumerate() {
+                    assert!(
+                        a.poc == b.poc && a.picture == b.picture,
+                        "{}: frame {i} differs at {threads} threads",
+                        path.display()
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("{checked} staged streams checked");
+    assert!(checked > 0, "no staged stream decoded");
 }

@@ -35,7 +35,7 @@
 //! single-tile picture; multi-slice / multi-tile boundary masking is a
 //! follow-up that threads the per-sample slice / tile id.
 
-use crate::picture::{sub_wh_c, Picture, Plane};
+use crate::picture::{Picture, Plane, sub_wh_c};
 use crate::simd;
 use crate::slice_data::{SaoComponent, SaoCtbParams};
 
@@ -158,15 +158,15 @@ impl ResolvedSao {
         log2_offset_scale_luma: u8,
         log2_offset_scale_chroma: u8,
     ) -> Self {
-        if params.merge_left {
-            if let Some(l) = left {
-                return *l;
-            }
+        if params.merge_left
+            && let Some(l) = left
+        {
+            return *l;
         }
-        if params.merge_up {
-            if let Some(a) = above {
-                return *a;
-            }
+        if params.merge_up
+            && let Some(a) = above
+        {
+            return *a;
         }
         let mut components = [ResolvedSaoComponent::off(); 3];
         for (cidx, comp) in components.iter_mut().enumerate() {
@@ -273,10 +273,7 @@ impl SaoBoundaries {
                 }
             }
         }
-        if !self.across_tiles && self.tile_id_of_ctb.get(a) != self.tile_id_of_ctb.get(b) {
-            return false;
-        }
-        true
+        self.across_tiles || self.tile_id_of_ctb.get(a) == self.tile_id_of_ctb.get(b)
     }
 }
 
@@ -328,7 +325,16 @@ pub fn apply_sao_ctb_full(
     };
     let (dst, dst_stride) = sao_out.plane_mut(plane);
     sao_ctb_core(
-        src, dst, dst_stride, 0, &geom, comp, x_ctb, y_ctb, n_w, n_h, boundaries, no_filter,
+        src,
+        dst,
+        dst_stride,
+        0,
+        &geom,
+        comp,
+        (x_ctb, y_ctb, n_w, n_h),
+        (0, n_h),
+        boundaries,
+        no_filter,
     );
 }
 
@@ -394,6 +400,9 @@ impl<'a> SaoSource<'a> {
 /// spans with the same equations. A PCM / bypass suppression map
 /// sends every sample through the per-sample form.
 #[allow(clippy::too_many_arguments)]
+/// `(j0, j1)` restricts the pass to the CTB's rows `j0 .. j1` (the
+/// whole CTB is `(0, n_h)`); the CTB-border tests stay those of the
+/// whole CTB.
 fn sao_ctb_core(
     src: SaoSource<'_>,
     dst: &mut [u16],
@@ -401,10 +410,8 @@ fn sao_ctb_core(
     dst_y_origin: usize,
     geom: &SaoPlaneGeom,
     comp: &ResolvedSaoComponent,
-    x_ctb: usize,
-    y_ctb: usize,
-    n_w: usize,
-    n_h: usize,
+    (x_ctb, y_ctb, n_w, n_h): (usize, usize, usize, usize),
+    (j0, j1): (usize, usize),
     boundaries: Option<&SaoBoundaries>,
     no_filter: Option<&crate::deblock::NoFilterMap<'_>>,
 ) {
@@ -412,8 +419,9 @@ fn sao_ctb_core(
         return;
     }
     let (nf_sw, nf_sh) = geom.sub;
-    let suppressed =
-        |x: usize, y: usize| -> bool { no_filter.is_some_and(|m| m.at_luma(x * nf_sw, y * nf_sh)) };
+    let suppressed = |x: usize, y: usize| -> bool {
+        no_filter.is_some_and(|m| m.sao_at_luma(x * nf_sw, y * nf_sh))
+    };
     let max = (1i32 << geom.bit_depth) - 1;
     let (pw, ph) = (geom.pw, geom.ph);
     let w = n_w.min(pw.saturating_sub(x_ctb));
@@ -485,7 +493,7 @@ fn sao_ctb_core(
             (0, w)
         };
         let n = hi.min(w).saturating_sub(lo);
-        for j in 0..h {
+        for j in j0..j1.min(h) {
             let ysj = y_ctb + j;
             let border_row = vertical && (j == 0 || j + 1 == h);
             let dr = ysj - dst_y_origin;
@@ -505,7 +513,7 @@ fn sao_ctb_core(
                     let ny = ysj as i64 + i64::from(dy);
                     ny >= 0
                         && (ny as usize) < ph
-                        && boundaries.map_or(true, |b| {
+                        && boundaries.is_none_or(|b| {
                             let (lx, ly) = (x_ctb * sw, ysj * sh);
                             b.neighbour_allowed(lx, ly, lx, ny as usize * sh)
                         })
@@ -538,7 +546,7 @@ fn sao_ctb_core(
         let left_class = u32::from(comp.band_position);
         let bands: [u32; 4] = core::array::from_fn(|k| (k as u32 + left_class) & 31);
         let off = &comp.offset_val;
-        for j in 0..h {
+        for j in j0..j1.min(h) {
             let ysj = y_ctb + j;
             let dr = ysj - dst_y_origin;
             let drow = &mut dst[dr * dst_stride + x_ctb..dr * dst_stride + x_ctb + w];
@@ -814,45 +822,109 @@ pub fn apply_sao_picture_in_place(
         if !any {
             continue;
         }
+        let mut rows = SaoRowFilter::default();
+        for ry in 0..pic_height_in_ctbs {
+            rows.row(
+                pic,
+                (plane, cidx, n_w, n_h),
+                ry,
+                ctb_sao,
+                pic_width_in_ctbs,
+                boundaries,
+                no_filter,
+            );
+        }
+    }
+}
+
+/// The in-place §8.7.3 pass over consecutive line ranges, top to
+/// bottom: each range classifies from a band of the pre-SAO samples —
+/// its own lines, the first line below it (not yet offset) and the
+/// last line above it, kept from before that line was offset.
+#[derive(Debug, Default)]
+pub(crate) struct SaoRowFilter {
+    band: Vec<u16>,
+    /// The pre-SAO last line of the previous range, per component.
+    above: [Vec<u16>; 3],
+}
+
+impl SaoRowFilter {
+    /// Offset CTB row `ry` of one component (`(plane, cIdx, CTB width,
+    /// CTB height)` in plane samples) in place — [`Self::lines`] over
+    /// the whole row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn row(
+        &mut self,
+        pic: &mut Picture,
+        spec: (Plane, usize, usize, usize),
+        ry: usize,
+        ctb_sao: &[ResolvedSao],
+        pic_width_in_ctbs: usize,
+        boundaries: Option<&SaoBoundaries>,
+        no_filter: Option<&crate::deblock::NoFilterMap<'_>>,
+    ) {
+        let n_h = spec.3;
+        self.lines(
+            pic,
+            spec,
+            (ry * n_h, (ry + 1) * n_h),
+            ctb_sao,
+            pic_width_in_ctbs,
+            boundaries,
+            no_filter,
+        );
+    }
+
+    /// Offset the plane lines `y_a .. y_b` of one component in place.
+    /// Ranges must come in increasing, contiguous order from line 0;
+    /// the lines `y_a .. y_b + 1` must hold final deblocked samples.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lines(
+        &mut self,
+        pic: &mut Picture,
+        (plane, cidx, n_w, n_h): (Plane, usize, usize, usize),
+        (y_a, y_b): (usize, usize),
+        ctb_sao: &[ResolvedSao],
+        pic_width_in_ctbs: usize,
+        boundaries: Option<&SaoBoundaries>,
+        no_filter: Option<&crate::deblock::NoFilterMap<'_>>,
+    ) {
         let geom = SaoPlaneGeom::of(pic, plane);
         let (pw, ph) = (geom.pw, geom.ph);
-        // The band: rows [y0 − 1, y0 + n_h] of the pre-SAO plane. Its
-        // first line (the row above) is kept from the previous band
-        // before that row was overwritten.
-        let mut band = vec![0u16; (n_h + 2) * pw];
-        let mut above_line: Vec<u16> = Vec::new();
-        for ry in 0..pic_height_in_ctbs {
-            let y0 = ry * n_h;
-            if y0 >= ph {
-                break;
+        let y_b = y_b.min(ph);
+        if y_a >= y_b {
+            return;
+        }
+        let h = y_b - y_a;
+        let y_origin = y_a.saturating_sub(1);
+        let band = &mut self.band;
+        band.resize((h + 2) * pw, 0);
+        let above_line = &mut self.above[cidx];
+        {
+            let (buf, stride) = pic.plane_mut(plane);
+            let band_rows = (y_b + 1).min(ph) - y_origin;
+            // Lines y_a .. min(y_b + 1, ph) come from the picture (not
+            // yet modified); the line above from the saved copy.
+            let first_fresh = if y_a == 0 { 0 } else { 1 };
+            for r in first_fresh..band_rows {
+                let y = y_origin + r;
+                band[r * pw..(r + 1) * pw].copy_from_slice(&buf[y * stride..y * stride + pw]);
             }
-            let h = n_h.min(ph - y0);
-            let y_origin = y0.saturating_sub(1);
-            {
-                let (buf, stride) = pic.plane_mut(plane);
-                let band_rows = (y0 + h + 1).min(ph) - y_origin;
-                // Rows y0 .. min(y0 + h + 1, ph) come from the picture
-                // (not yet modified); the row above from the saved line.
-                let first_fresh = if y0 == 0 { 0 } else { 1 };
-                for r in first_fresh..band_rows {
-                    let y = y_origin + r;
-                    band[r * pw..(r + 1) * pw].copy_from_slice(&buf[y * stride..y * stride + pw]);
-                }
-                if y0 > 0 {
-                    band[..pw].copy_from_slice(&above_line);
-                }
-                // Save the pre-SAO last line of this row for the next.
-                above_line.clear();
-                above_line
-                    .extend_from_slice(&band[(h + first_fresh - 1) * pw..(h + first_fresh) * pw]);
+            if y_a > 0 {
+                band[..pw].copy_from_slice(above_line);
             }
-            let src = SaoSource {
-                buf: &band,
-                stride: pw,
-                y_origin,
-            };
-            let (dst, dst_stride) = pic.plane_mut(plane);
-            sao_ctb_row_core(
+            // Save the pre-SAO last line of this range for the next.
+            above_line.clear();
+            above_line.extend_from_slice(&band[(h + first_fresh - 1) * pw..(h + first_fresh) * pw]);
+        }
+        let src = SaoSource {
+            buf: band,
+            stride: pw,
+            y_origin,
+        };
+        let (dst, dst_stride) = pic.plane_mut(plane);
+        for ry in y_a / n_h..y_b.div_ceil(n_h) {
+            sao_ctb_row_lines(
                 src,
                 dst,
                 dst_stride,
@@ -863,6 +935,7 @@ pub fn apply_sao_picture_in_place(
                 ry,
                 cidx,
                 (n_w, n_h),
+                (y_a, y_b),
                 boundaries,
                 no_filter,
             );
@@ -888,7 +961,50 @@ pub(crate) fn sao_ctb_row_core(
     boundaries: Option<&SaoBoundaries>,
     no_filter: Option<&crate::deblock::NoFilterMap<'_>>,
 ) {
-    let (n_w, n_h) = ctb_dims;
+    let n_h = ctb_dims.1;
+    sao_ctb_row_lines(
+        src,
+        dst,
+        dst_stride,
+        dst_y_origin,
+        geom,
+        ctb_sao,
+        pic_width_in_ctbs,
+        ry,
+        cidx,
+        ctb_dims,
+        (ry * n_h, (ry + 1) * n_h),
+        boundaries,
+        no_filter,
+    );
+}
+
+/// [`sao_ctb_row_core`] restricted to the plane lines `y_a .. y_b` of
+/// CTB row `ry`.
+#[allow(clippy::too_many_arguments)]
+fn sao_ctb_row_lines(
+    src: SaoSource<'_>,
+    dst: &mut [u16],
+    dst_stride: usize,
+    dst_y_origin: usize,
+    geom: &SaoPlaneGeom,
+    ctb_sao: &[ResolvedSao],
+    pic_width_in_ctbs: usize,
+    ry: usize,
+    cidx: usize,
+    (n_w, n_h): (usize, usize),
+    (y_a, y_b): (usize, usize),
+    boundaries: Option<&SaoBoundaries>,
+    no_filter: Option<&crate::deblock::NoFilterMap<'_>>,
+) {
+    let y_ctb = ry * n_h;
+    let rows = (
+        y_a.saturating_sub(y_ctb),
+        y_b.saturating_sub(y_ctb).min(n_h),
+    );
+    if rows.0 >= rows.1 {
+        return;
+    }
     for rx in 0..pic_width_in_ctbs {
         let resolved = &ctb_sao[ry * pic_width_in_ctbs + rx];
         sao_ctb_core(
@@ -898,10 +1014,8 @@ pub(crate) fn sao_ctb_row_core(
             dst_y_origin,
             geom,
             &resolved.components[cidx],
-            rx * n_w,
-            ry * n_h,
-            n_w,
-            n_h,
+            (rx * n_w, y_ctb, n_w, n_h),
+            rows,
             boundaries,
             no_filter,
         );

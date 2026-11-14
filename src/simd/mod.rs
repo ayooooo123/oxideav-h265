@@ -27,8 +27,7 @@ pub fn set_enabled(on: bool) {
 #[must_use]
 #[inline(always)]
 pub fn enabled() -> bool {
-    (cfg!(target_arch = "aarch64")
-        || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
+    (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
         && ENABLED.load(Ordering::Relaxed)
 }
 
@@ -241,7 +240,7 @@ pub(crate) fn both<R>(f: impl Fn() -> R) -> (R, R) {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
-    use crate::inter_pred::{interp_chroma_block, interp_luma_block, RefPlane};
+    use crate::inter_pred::{RefPlane, interp_chroma_block, interp_luma_block};
 
     struct Lcg(u64);
 
@@ -297,7 +296,7 @@ mod tests {
     #[test]
     fn sao_matches_portable_on_random_pictures() {
         use crate::picture::{Picture, Plane};
-        use crate::sao::{apply_sao_picture_in_place, ResolvedSao, ResolvedSaoComponent};
+        use crate::sao::{ResolvedSao, ResolvedSaoComponent, apply_sao_picture_in_place};
         let mut rng = Lcg(0x5341_4f21);
         for case in 0..300 {
             let bit_depth = [8u8, 10, 12, 14, 16, 9][rng.below(6) as usize];
@@ -357,8 +356,8 @@ mod tests {
     /// chroma format.
     #[test]
     fn inter_prediction_matches_portable_on_random_units() {
-        use crate::picture::{sub_wh_c, Picture, Plane};
-        use crate::recon::{reconstruct_inter_pu_weighted, ReconParams, ResolvedList};
+        use crate::picture::{Picture, Plane, sub_wh_c};
+        use crate::recon::{ReconParams, ResolvedList, reconstruct_inter_pu_weighted};
         let mut rng = Lcg(0x5055_2121);
         for case in 0..1500 {
             let bit_depth = [8u8, 8, 10, 10, 12, 9, 16][rng.below(7) as usize];
@@ -453,7 +452,7 @@ mod tests {
     #[test]
     fn luma_deblocking_matches_portable_on_random_segments() {
         use crate::deblock::{
-            filter_luma_block_edge_gated, EdgePos, EdgeQp, EdgeType, SamplePlane,
+            EdgePos, EdgeQp, EdgeType, SamplePlane, filter_luma_block_edge_gated,
         };
         let mut rng = Lcg(0x4442_4c4b);
         let mut decisions = [0usize; 3];

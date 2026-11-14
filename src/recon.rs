@@ -26,26 +26,26 @@
 
 use crate::availability::PictureTiling;
 use crate::binarization::{
-    derive_intra_pred_mode_c, derive_intra_pred_mode_y, intra_luma_cand_mode_list,
-    luma_intra_mode_source_from_flag, CuPredMode, LumaIntraModeSource, PartMode,
+    CuPredMode, LumaIntraModeSource, PartMode, derive_intra_pred_mode_c, derive_intra_pred_mode_y,
+    intra_luma_cand_mode_list, luma_intra_mode_source_from_flag,
 };
 use crate::intra_mode_field::{IntraModeField, Neighbour};
 use crate::intra_pred::{
-    intra_predict_with_substitution, Component as IpComponent, IntraPredError, IntraPredParams,
-    MarkedReferenceSamples, INTRA_DC,
+    Component as IpComponent, INTRA_DC, IntraPredError, IntraPredParams, MarkedReferenceSamples,
+    intra_predict_with_substitution,
 };
-use crate::picture::{clip1, sub_wh_c, Picture, Plane};
+use crate::picture::{Picture, Plane, clip1, sub_wh_c};
 use crate::scaling_list::ScalingFactors;
 use crate::slice_data::{CodingQuadtree, CodingTreeUnit, CodingUnit, IntraLumaMode};
 use crate::transform::{
-    rdpcm_accumulate, BlockParams, Component as TfComponent, PredMode,
-    TransformError,
+    BlockParams, Component as TfComponent, PredMode, TransformError, rdpcm_accumulate,
 };
 use crate::transform_tree::TransformTree;
 use crate::transform_unit::TransformUnit;
 
 /// Errors raised while reconstructing samples from a decoded CTU.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReconError {
     /// A §8.4.4.2 intra-prediction primitive failed.
     IntraPred(IntraPredError),
@@ -56,10 +56,27 @@ pub enum ReconError {
     /// The decoded CTU carried an inter prediction unit, which the intra
     /// reconstruction path does not handle.
     InterNotSupported,
-    /// A used reference list entry is the §8.3.2 "no reference picture":
-    /// the RPS names a picture the DPB does not hold (never decoded, or
-    /// cleared when the active SPS changed).
-    MissingReference,
+    /// A prediction unit predicts from `RefPicListX[ refIdx ]` (§8.5.3.3.2)
+    /// but that entry is "no reference picture" — the slice's §8.3.2
+    /// reference picture set names a picture the DPB does not hold (a
+    /// stream entered mid-sequence, or a lost picture) — or `ref_idx`
+    /// lies outside the §8.3.4 list.
+    MissingReference {
+        /// `X` of `RefPicListX` (0 or 1).
+        list: u8,
+        /// The PU's `ref_idx_lX`.
+        ref_idx: i32,
+        /// The number of entries `RefPicListX` holds.
+        list_len: usize,
+        /// `PicOrderCntVal` of the picture being reconstructed, when known.
+        poc: Option<i32>,
+    },
+    /// A P / B picture reached inter reconstruction with no §8.3.4
+    /// reference picture lists (none were built for it).
+    NoReferenceLists {
+        /// `PicOrderCntVal` of the picture being reconstructed.
+        poc: i32,
+    },
     /// The §6.4.1 picture-tiling geometry needed for neighbour
     /// availability could not be built.
     Tiling(crate::availability::AvailabilityError),
@@ -74,15 +91,62 @@ impl core::fmt::Display for ReconError {
             Self::InterNotSupported => {
                 f.write_str("inter prediction is not reconstructed by the intra path")
             }
-            Self::MissingReference => {
-                f.write_str("reference picture is missing (the RPS names no picture in the DPB)")
+            Self::MissingReference {
+                list,
+                ref_idx,
+                list_len,
+                poc,
+            } => {
+                if let Some(poc) = poc {
+                    write!(f, "picture POC {poc}: ")?;
+                }
+                if (0..*list_len as i64).contains(&i64::from(*ref_idx)) {
+                    write!(
+                        f,
+                        "RefPicList{list}[{ref_idx}] is \"no reference picture\" \
+                         (the reference picture set names a picture the DPB does not hold)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "ref_idx_l{list} = {ref_idx} lies outside RefPicList{list} \
+                         ({list_len} entries)"
+                    )
+                }
             }
+            Self::NoReferenceLists { poc } => write!(
+                f,
+                "picture POC {poc}: no reference picture lists were built for an inter picture"
+            ),
             Self::Tiling(e) => write!(f, "picture tiling geometry invalid: {e}"),
         }
     }
 }
 
 impl std::error::Error for ReconError {}
+
+impl ReconError {
+    /// Attach the current picture's `PicOrderCntVal` to a
+    /// [`Self::MissingReference`] that lacks it (other variants pass
+    /// through unchanged).
+    #[must_use]
+    pub(crate) fn in_picture(self, picture_poc: i32) -> Self {
+        match self {
+            Self::MissingReference {
+                list,
+                ref_idx,
+                list_len,
+                poc: None,
+            } => Self::MissingReference {
+                list,
+                ref_idx,
+                list_len,
+                poc: Some(picture_poc),
+            },
+            e => e,
+        }
+    }
+}
 
 impl From<IntraPredError> for ReconError {
     fn from(e: IntraPredError) -> Self {
@@ -349,11 +413,23 @@ fn gather_reference_samples(
             && (y as usize) < ph
             && ctx.ref_sample_available(xb, yb, x, y, sub_w, sub_h)
     };
+    let pi = match plane {
+        Plane::Luma => 0,
+        Plane::Cb => 1,
+        Plane::Cr => 2,
+    };
+    let saved = ctx
+        .unfiltered_above
+        .as_ref()
+        .map(|lines| &lines[pi])
+        .filter(|(y, _)| yb > 0 && *y == yb - 1);
     let read = |x: i64, y: i64, ok: bool| -> (i32, bool) {
-        if ok {
-            (pic.sample(plane, x as usize, y as usize), true)
-        } else {
-            (0, false)
+        if !ok {
+            return (0, false);
+        }
+        match saved {
+            Some((sy, line)) if y as usize == *sy => (i32::from(line[x as usize]), true),
+            _ => (pic.sample(plane, x as usize, y as usize), true),
         }
     };
     // Corner p[−1][−1].
@@ -595,8 +671,18 @@ fn intra_residual_array(
     transform_skip: bool,
 ) -> Result<Vec<i32>, ReconError> {
     let mut r = vec![0; n_tbs * n_tbs];
-    intra_residual_array_into(params, cidx, n_tbs, pred_mode_intra, levels, qp,
-        transquant_bypass, transform_skip, None, &mut r)?;
+    intra_residual_array_into(
+        params,
+        cidx,
+        n_tbs,
+        pred_mode_intra,
+        levels,
+        qp,
+        transquant_bypass,
+        transform_skip,
+        None,
+        &mut r,
+    )?;
     Ok(r)
 }
 
@@ -753,13 +839,13 @@ fn build_list_prediction<'a>(
             crate::inter_pred::InterPredError::ReferenceFormatMismatch,
         ));
     }
-    let (lw, lh) = reference.plane_dims(Plane::Luma);
-    let lp = RefPlane::new(reference.plane(Plane::Luma), lw, lh).map_err(ReconError::InterPred)?;
+    // A reference still being decoded by a frame-thread worker is read
+    // through its published rows.
+    let lp = RefPlane::of_picture(reference, Plane::Luma).map_err(ReconError::InterPred)?;
     let (cb, cr) = if chroma_array_type != 0 {
-        let (cw, ch) = reference.plane_dims(Plane::Cb);
         (
-            Some(RefPlane::new(reference.plane(Plane::Cb), cw, ch).map_err(ReconError::InterPred)?),
-            Some(RefPlane::new(reference.plane(Plane::Cr), cw, ch).map_err(ReconError::InterPred)?),
+            Some(RefPlane::of_picture(reference, Plane::Cb).map_err(ReconError::InterPred)?),
+            Some(RefPlane::of_picture(reference, Plane::Cr).map_err(ReconError::InterPred)?),
         )
     } else {
         (None, None)
@@ -1104,12 +1190,12 @@ impl ResidualWalk<'_> {
                         }
                         if params.chroma_array_type != 0 {
                             let (sw, sh) = sub_wh_c(params.chroma_array_type);
-                            let (xb, yb) =
-                                if log2_trafo_size == 2 && params.chroma_array_type != 3 {
-                                    (x0 & !7, y0 & !7)
-                                } else {
-                                    (x0, y0)
-                                };
+                            let (xb, yb) = if log2_trafo_size == 2 && params.chroma_array_type != 3
+                            {
+                                (x0 & !7, y0 & !7)
+                            } else {
+                                (x0, y0)
+                            };
                             for (cidx, blocks) in [
                                 (TfComponent::Cb, &unit.residual_cb),
                                 (TfComponent::Cr, &unit.residual_cr),
@@ -1393,6 +1479,11 @@ pub struct ReconCtx {
     /// samples from non-`MODE_INTRA` coding units are "not available
     /// for intra prediction".
     constrained_intra: bool,
+    /// The unfiltered last line of the CTB row above the one being
+    /// reconstructed, per plane as `(plane row, samples)`: a row-
+    /// progressive decode deblocks that row before this one predicts
+    /// from it, so §8.4.4.2 reads its pre-filter samples from here.
+    unfiltered_above: Option<[(usize, Vec<u16>); 3]>,
 }
 
 /// §8.6.1 quantization-parameter derivation state: the per-4×4 `QpY`
@@ -1463,6 +1554,18 @@ impl QpState {
 }
 
 impl ReconCtx {
+    /// Keep the unfiltered last line of each plane's CTB row above (see
+    /// the `unfiltered_above` field): `lines[plane] = (plane row,
+    /// samples)`.
+    pub(crate) fn set_unfiltered_above(&mut self, lines: [(usize, Vec<u16>); 3]) {
+        self.unfiltered_above = Some(lines);
+    }
+
+    /// The saved lines' buffers back, for reuse.
+    pub(crate) fn take_unfiltered_above(&mut self) -> Option<[(usize, Vec<u16>); 3]> {
+        self.unfiltered_above.take()
+    }
+
     /// Build the neighbour context for a `pic_width` × `pic_height` luma
     /// picture with the given `CtbLog2SizeY` / `MinTbLog2SizeY` and tile
     /// layout.
@@ -1496,6 +1599,7 @@ impl ReconCtx {
             slice_addr_rs: vec![0u32; (pic_w_ctbs * pic_h_ctbs) as usize],
             qp: None,
             constrained_intra: false,
+            unfiltered_above: None,
         })
     }
 
@@ -1564,6 +1668,7 @@ impl ReconCtx {
             slice_addr_rs: vec![0u32; (pic_w_ctbs * pic_h_ctbs) as usize],
             qp: None,
             constrained_intra: false,
+            unfiltered_above: None,
         })
     }
 
@@ -2435,50 +2540,47 @@ fn reconstruct_cu(
     // the four luma PBs (each carrying that PB's luma mode); chroma uses
     // the CU-level IntraPredModeC throughout.
     if let Some(tree) = &cu.transform_tree {
-        if is_nxn {
-            if let TransformTree::Split { children, .. } = tree {
-                let half = n_cb / 2;
-                // §7.3.8.10: when the four children are 4×4 luma leaves
-                // (and ChromaArrayType != 3), the CU's chroma transform
-                // blocks are decoded once, deferred to blkIdx == 3 — the
-                // children carry no chroma of their own.
-                let child_log2 = cu.log2_cb_size - 1;
-                let defer_chroma = child_log2 == 2
-                    && params.chroma_array_type != 0
-                    && params.chroma_array_type != 3;
-                let offsets = [(0, 0), (half, 0), (0, half), (half, half)];
-                for (i, (child, (dx, dy))) in children.iter().zip(offsets).enumerate() {
-                    reconstruct_transform_tree(
-                        pic,
-                        params,
-                        ctx,
-                        child,
-                        x_cb + dx,
-                        y_cb + dy,
-                        child_log2,
-                        pb_modes[i],
-                        modes_c[i],
-                        qp_y,
-                        cu.cu_transquant_bypass_flag,
-                        defer_chroma,
-                    )?;
-                }
-                if defer_chroma {
-                    reconstruct_deferred_chroma(
-                        pic,
-                        params,
-                        ctx,
-                        children,
-                        x_cb,
-                        y_cb,
-                        cu.log2_cb_size,
-                        intra_pred_mode_c,
-                        qp_y,
-                        cu.cu_transquant_bypass_flag,
-                    )?;
-                }
-                return Ok(());
+        if is_nxn && let TransformTree::Split { children, .. } = tree {
+            let half = n_cb / 2;
+            // §7.3.8.10: when the four children are 4×4 luma leaves
+            // (and ChromaArrayType != 3), the CU's chroma transform
+            // blocks are decoded once, deferred to blkIdx == 3 — the
+            // children carry no chroma of their own.
+            let child_log2 = cu.log2_cb_size - 1;
+            let defer_chroma =
+                child_log2 == 2 && params.chroma_array_type != 0 && params.chroma_array_type != 3;
+            let offsets = [(0, 0), (half, 0), (0, half), (half, half)];
+            for (i, (child, (dx, dy))) in children.iter().zip(offsets).enumerate() {
+                reconstruct_transform_tree(
+                    pic,
+                    params,
+                    ctx,
+                    child,
+                    x_cb + dx,
+                    y_cb + dy,
+                    child_log2,
+                    pb_modes[i],
+                    modes_c[i],
+                    qp_y,
+                    cu.cu_transquant_bypass_flag,
+                    defer_chroma,
+                )?;
             }
+            if defer_chroma {
+                reconstruct_deferred_chroma(
+                    pic,
+                    params,
+                    ctx,
+                    children,
+                    x_cb,
+                    y_cb,
+                    cu.log2_cb_size,
+                    intra_pred_mode_c,
+                    qp_y,
+                    cu.cu_transquant_bypass_flag,
+                )?;
+            }
+            return Ok(());
         }
         reconstruct_transform_tree(
             pic,
@@ -3039,7 +3141,7 @@ mod tests {
             log2_trafo_size: log2,
             last_sig_coeff_x: 0,
             last_sig_coeff_y: 0,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -3104,7 +3206,7 @@ mod tests {
                 log2_trafo_size: 4,
                 last_sig_coeff_x: 15,
                 last_sig_coeff_y: 15,
-                levels,
+                levels: levels.into(),
                 transform_skip: false,
                 explicit_rdpcm_flag: false,
                 explicit_rdpcm_dir_flag: false,
@@ -3229,7 +3331,7 @@ mod tests {
             log2_trafo_size: 2,
             last_sig_coeff_x: 3,
             last_sig_coeff_y: 3,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: true,
             explicit_rdpcm_dir_flag: true, // vertical
@@ -3243,7 +3345,7 @@ mod tests {
         }
         let rb_h = ResidualBlock {
             explicit_rdpcm_dir_flag: false, // horizontal
-            levels: levels_h,
+            levels: levels_h.into(),
             ..rb
         };
         let r = inter_residual_block(&params, &rb_h, TfComponent::Luma, 25, true).unwrap();
@@ -3863,7 +3965,7 @@ mod tests {
             log2_trafo_size: 4,
             last_sig_coeff_x: 15,
             last_sig_coeff_y: 15,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -3971,7 +4073,7 @@ mod tests {
             log2_trafo_size: 3,
             last_sig_coeff_x: 7,
             last_sig_coeff_y: 7,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -4011,7 +4113,7 @@ mod tests {
             log2_trafo_size: 3,
             last_sig_coeff_x: 7,
             last_sig_coeff_y: 7,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -4086,7 +4188,7 @@ mod tests {
             log2_trafo_size: 4,
             last_sig_coeff_x: 15,
             last_sig_coeff_y: 15,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -4180,7 +4282,7 @@ mod tests {
             log2_trafo_size: 3,
             last_sig_coeff_x: 7,
             last_sig_coeff_y: 7,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,
@@ -4216,7 +4318,7 @@ mod tests {
             log2_trafo_size: 3,
             last_sig_coeff_x: 7,
             last_sig_coeff_y: 7,
-            levels,
+            levels: levels.into(),
             transform_skip: false,
             explicit_rdpcm_flag: false,
             explicit_rdpcm_dir_flag: false,

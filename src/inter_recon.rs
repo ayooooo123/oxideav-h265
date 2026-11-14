@@ -26,10 +26,10 @@
 
 use crate::dpb::{DpbEntry, RefPicLists};
 use crate::inter_pred::{PuWeights, WpListWeights};
-use crate::motion::{derive_chroma_mv, MotionField};
-use crate::picture::{sub_wh_c, Picture, Plane};
-use crate::pu_mv::{resolve_cu_motion, InterCuDesc, PuMotion, PuMvContext, PuRect};
-use crate::recon::{add_cu_residual, predict_inter_pu_into, ReconError, ReconParams, ResolvedList};
+use crate::motion::{MotionField, derive_chroma_mv};
+use crate::picture::{Picture, Plane, sub_wh_c};
+use crate::pu_mv::{InterCuDesc, PuMotion, PuMvContext, PuRect, resolve_cu_motion};
+use crate::recon::{ReconError, ReconParams, ResolvedList, add_cu_residual, predict_inter_pu_into};
 use crate::slice_data::{CodingUnit, PredictionUnit};
 
 /// The slice's §7.4.7.3-derived weighted-prediction tables, resolved
@@ -139,6 +139,25 @@ impl<'a> RefListAccess<'a> {
     }
 
     /// The raw `RefPicListX[ ref_idx ]` slot value.
+    /// The number of entries `RefPicListX` holds (0 for an absent list).
+    fn list_len(&self, list: usize) -> usize {
+        if list == 0 {
+            self.lists.list0.len()
+        } else {
+            self.lists.list1.as_ref().map_or(0, Vec::len)
+        }
+    }
+
+    /// The [`ReconError::MissingReference`] for `RefPicListX[ ref_idx ]`.
+    fn missing(&self, list: usize, ref_idx: i32) -> ReconError {
+        ReconError::MissingReference {
+            list: list as u8,
+            ref_idx,
+            list_len: self.list_len(list),
+            poc: None,
+        }
+    }
+
     fn slot(&self, list: usize, ref_idx: i32) -> Option<usize> {
         if ref_idx < 0 {
             return None;
@@ -182,54 +201,53 @@ pub fn reconstruct_inter_cu(
 ) -> Result<(), ReconError> {
     // §8.5.3.1: a prediction from the current picture (intra block
     // copy) reads the current decoded samples before in-loop
-    // filtering. The §8.5.3.1 availability constraints guarantee every
-    // referenced sample precedes this coding block in z-scan order, so
-    // one snapshot at CU entry is exact.
+    // filtering, as they stand at CU entry (the §8.5.3.2.1 constraints
+    // put every referenced sample before this coding block in z-scan
+    // order). Each such prediction gets a copy of just the window it
+    // reads — the reference block plus the interpolation reach —
+    // instead of the picture.
+    let mut windows: Vec<[Option<CurrPicWindow>; 2]> = Vec::new();
     let needs_curr = refs.lists.list0.contains(&Some(crate::dpb::CURR_PIC))
         || refs
             .lists
             .list1
             .as_ref()
             .is_some_and(|l| l.contains(&Some(crate::dpb::CURR_PIC)));
-    let needs_curr = needs_curr
-        && motions.iter().any(|m| {
-            (m.pred_flag_l0 && refs.is_curr_pic(0, m.ref_idx_l0))
-                || (m.pred_flag_l1 && refs.is_curr_pic(1, m.ref_idx_l1))
-        });
-    let snapshot: Option<Picture> = needs_curr.then(|| pic.clone());
+    if needs_curr {
+        windows.reserve(motions.len());
+        for (rect, motion) in rects.iter().zip(motions.iter()) {
+            let window = |list: usize, pred_flag: bool, ref_idx: i32, mv: [i32; 2]| {
+                (pred_flag && refs.is_curr_pic(list, ref_idx))
+                    .then(|| CurrPicWindow::copy(pic, rect, mv))
+            };
+            windows.push([
+                window(0, motion.pred_flag_l0, motion.ref_idx_l0, motion.mv_l0),
+                window(1, motion.pred_flag_l1, motion.ref_idx_l1, motion.mv_l1),
+            ]);
+        }
+    }
 
-    for (rect, motion) in rects.iter().zip(motions.iter()) {
-        let l0 = match resolve_list(
+    for (i, (rect, motion)) in rects.iter().zip(motions.iter()).enumerate() {
+        let pu_windows = windows.get(i);
+        // A list this PU does not use still names a picture (never
+        // read); a P slice whose only reference is the current picture
+        // has no other to name than the window.
+        let spare = pu_windows
+            .and_then(|w| w[0].as_ref().or(w[1].as_ref()))
+            .map(|w| &w.picture);
+        let l0 = resolve_list(
             params,
             refs,
-            snapshot.as_ref(),
+            (pu_windows.and_then(|w| w[0].as_ref()), spare),
             0,
             motion.pred_flag_l0,
             motion.ref_idx_l0,
             motion.mv_l0,
-        ) {
-            Ok(l0) => l0,
-            Err(e) => {
-                // An unused L0 with no picture to stand in must not hide
-                // a used L1's missing reference (every reference cleared).
-                if !motion.pred_flag_l0 && motion.pred_flag_l1 {
-                    resolve_list(
-                        params,
-                        refs,
-                        snapshot.as_ref(),
-                        1,
-                        true,
-                        motion.ref_idx_l1,
-                        motion.mv_l1,
-                    )?;
-                }
-                return Err(e);
-            }
-        };
+        )?;
         let l1 = resolve_list(
             params,
             refs,
-            snapshot.as_ref(),
+            (pu_windows.and_then(|w| w[1].as_ref()), spare),
             1,
             motion.pred_flag_l1,
             motion.ref_idx_l1,
@@ -262,18 +280,70 @@ pub fn reconstruct_inter_cu(
     }
 }
 
+/// The part of the current picture one intra-block-copy prediction
+/// reads, copied out before the coding unit writes its samples.
+struct CurrPicWindow {
+    /// The window as a picture of its own.
+    picture: Picture,
+    /// Luma position of the window's top-left sample in the current
+    /// picture (multiples of `SubWidthC` / `SubHeightC`).
+    origin: (usize, usize),
+}
+
+impl CurrPicWindow {
+    /// How far past the reference block the window reaches, in luma
+    /// samples: the 8-tap luma filter reads 3 before / 4 after the
+    /// block, the 4-tap chroma filter 1 / 2 chroma samples.
+    const REACH: i64 = 8;
+
+    /// Copy the window a prediction block `rect` displaced by the luma
+    /// motion vector `mv` reads. A side of the window that would leave
+    /// the picture stops at the picture edge, so the reference sample
+    /// padding (`Clip3` of the coordinates) sees the same edge samples
+    /// it would in the whole picture.
+    fn copy(pic: &Picture, rect: &PuRect, mv: [i32; 2]) -> Self {
+        let span = |pos: usize, len: usize, mv: i32, size: usize| -> (usize, usize) {
+            let base = pos as i64 + i64::from(mv >> 2);
+            let last = size as i64 - 1;
+            let lo = (base - Self::REACH).clamp(0, last) & !1;
+            let hi = ((base + len as i64 + Self::REACH).clamp(0, last) | 1).min(last);
+            (lo as usize, (hi - lo + 1) as usize)
+        };
+        // A picture stored as a band (a row or tile being decoded on
+        // its own) is copied as it is.
+        if pic.band(Plane::Luma) != (0, 0, pic.width_luma())
+            || pic.stored_rows(Plane::Luma) != pic.height_luma()
+            || pic.width_luma() < 2
+            || pic.height_luma() < 2
+        {
+            return Self {
+                picture: pic.clone(),
+                origin: (0, 0),
+            };
+        }
+        let (x0, w) = span(rect.x_pb, rect.n_pb_w, mv[0], pic.width_luma());
+        let (y0, h) = span(rect.y_pb, rect.n_pb_h, mv[1], pic.height_luma());
+        Self {
+            picture: pic.cropped(x0, y0, w, h),
+            origin: (x0, y0),
+        }
+    }
+}
+
 /// Build a [`ResolvedList`] for one reference list, deriving the §8.5.3.2.10
 /// chroma MV and fetching `RefPicListX[ refIdx ]`. An unused list (or a
 /// list whose reference resolves to "no reference picture") becomes a
 /// `pred_flag == false` entry pointing at a fallback picture (never read).
 ///
-/// `curr_snapshot` is the pre-in-loop-filter copy of the current
-/// picture (`Some` exactly when the CU references the §8.3.4 currPic —
-/// intra block copy).
+/// `curr_window` is the copied window of the current picture (`Some`
+/// exactly when this list references the §8.3.4 currPic — intra block
+/// copy); the motion vectors handed on are then relative to it.
+/// `spare` is a picture an unused list may name when the reference
+/// lists hold no decoded picture at all.
 fn resolve_list<'a, 'b>(
     params: &ReconParams,
     refs: &'b RefListAccess<'a>,
-    curr_snapshot: Option<&'b Picture>,
+    (curr_window, spare): (Option<&'b CurrPicWindow>, Option<&'b Picture>),
     list: usize,
     pred_flag: bool,
     ref_idx: i32,
@@ -288,13 +358,24 @@ where
         (1, 1)
     };
     if pred_flag {
-        let ref_pic: Option<&'b Picture> = if refs.is_curr_pic(list, ref_idx) {
-            curr_snapshot
-        } else {
-            refs.ref_pic(list, ref_idx)
-        };
-        if let Some(ref_pic) = ref_pic {
-            let mv_c = derive_chroma_mv(mv_l, sw as i32, sh as i32);
+        let mv_c = derive_chroma_mv(mv_l, sw as i32, sh as i32);
+        if refs.is_curr_pic(list, ref_idx) {
+            if let Some(window) = curr_window {
+                // The window's origin, in quarter luma / eighth chroma
+                // samples, comes off the vectors: whole samples, so the
+                // fractional phases are untouched.
+                let (ox, oy) = (window.origin.0 as i32, window.origin.1 as i32);
+                return Ok(ResolvedList {
+                    pred_flag: true,
+                    mv_l: [mv_l[0] - 4 * ox, mv_l[1] - 4 * oy],
+                    mv_c: [
+                        mv_c[0] - 8 * (ox / sw as i32),
+                        mv_c[1] - 8 * (oy / sh as i32),
+                    ],
+                    ref_pic: &window.picture,
+                });
+            }
+        } else if let Some(ref_pic) = refs.ref_pic(list, ref_idx) {
             return Ok(ResolvedList {
                 pred_flag: true,
                 mv_l,
@@ -302,17 +383,18 @@ where
                 ref_pic,
             });
         }
-        // A used list with an unresolvable reference is a malformed stream
-        // (or one whose SPS changed under it); surface it rather than
-        // silently dropping the prediction.
-        return Err(ReconError::MissingReference);
+        // A used list with an unresolvable reference is a malformed stream;
+        // surface it rather than silently dropping the prediction.
+        return Err(refs.missing(list, ref_idx));
     }
     // Unused list: point at any available picture (the prediction skips it).
+    // With none at all, the used list of this PU is missing too; report
+    // RefPicList0[ 0 ] (the slot every P / B slice holds).
     let fallback = refs
         .ref_pic(0, 0)
         .or_else(|| refs.ref_pic(1, 0))
-        .or(curr_snapshot)
-        .ok_or(ReconError::InterNotSupported)?;
+        .or(spare)
+        .ok_or_else(|| refs.missing(0, 0))?;
     Ok(ResolvedList {
         pred_flag: false,
         mv_l: [0, 0],
@@ -383,15 +465,12 @@ fn mark_nonzero_luma(
     match tree {
         TransformTree::Leaf { cbf_luma, unit } => {
             let has_coeff = *cbf_luma
-                && unit
-                    .residual_luma
-                    .as_ref()
-                    .is_some_and(|rb| {
-                        let last = rb.last_sig_coeff_y as usize * rb.size()
-                            + rb.last_sig_coeff_x as usize;
-                        rb.levels.get(last).is_some_and(|&l| l != 0)
-                            || rb.levels.iter().any(|&l| l != 0)
-                    });
+                && unit.residual_luma.as_ref().is_some_and(|rb| {
+                    let last =
+                        rb.last_sig_coeff_y as usize * rb.size() + rb.last_sig_coeff_x as usize;
+                    rb.levels.get(last).is_some_and(|&l| l != 0)
+                        || rb.levels.iter().any(|&l| l != 0)
+                });
             if has_coeff {
                 field.mark_nonzero_coeff(x0, y0, n, n);
             }
@@ -596,7 +675,7 @@ pub struct PictureReconstructor<'a> {
     edges: crate::deblock::DeblockEdgeMap,
     /// §8.7.2.5.4 / §8.7.3.1 — per-4×4-cell loop-filter suppression for
     /// PCM (`pcm_loop_filter_disabled_flag`) / transquant-bypass CUs.
-    no_filter_cells: Vec<bool>,
+    no_filter_cells: Vec<u8>,
     /// The stored cell rectangle of `no_filter_cells`: `(first cell
     /// column, first cell row, stored columns)` (a band).
     no_filter_rect: (usize, usize, usize),
@@ -664,7 +743,7 @@ pub struct BandOutput {
     /// `QpY` cells of the band (`rows / 4` cell rows of `width / 4`).
     pub qp_cells: Vec<i8>,
     /// Loop-filter suppression cells of the band (same layout).
-    pub no_filter: Vec<bool>,
+    pub no_filter: Vec<u8>,
     /// The band's deblocking edge strengths.
     pub edges: crate::deblock::DeblockEdgeMap,
     /// Tile bands: CUs on the left / top boundary (their edges are
@@ -750,7 +829,7 @@ impl<'a> PictureReconstructor<'a> {
             boundary_cus: Vec::new(),
             halo: true,
             edges: crate::deblock::DeblockEdgeMap::new(pic_width_luma, pic_height_luma),
-            no_filter_cells: vec![false; w4 * h4],
+            no_filter_cells: vec![0; w4 * h4],
             no_filter_rect: (0, 0, w4),
             prev_slice_addr: None,
             prev_tile: None,
@@ -864,7 +943,7 @@ impl<'a> PictureReconstructor<'a> {
             boundary_cus: Vec::new(),
             halo: halo > 0 || y0 == 0,
             edges: crate::deblock::DeblockEdgeMap::new_rect_band((x0, y0, w, rows)),
-            no_filter_cells: vec![false; cols4 * rows.div_ceil(4)],
+            no_filter_cells: vec![0; cols4 * rows.div_ceil(4)],
             no_filter_rect: (x0 / 4, y0 / 4, cols4),
             prev_slice_addr: None,
             prev_tile: None,
@@ -1005,8 +1084,14 @@ impl<'a> PictureReconstructor<'a> {
     /// §7.4.9.3 SAO parameters.
     ///
     /// # Errors
-    /// Propagates [`ReconError`] from the per-CU reconstruction.
+    /// Propagates [`ReconError`] from the per-CU reconstruction (a
+    /// [`ReconError::MissingReference`] carries this picture's POC).
     pub fn push_ctu(&mut self, placed: &PlacedInterCtu<'_>) -> Result<(), ReconError> {
+        let poc = self.slice.curr_poc;
+        self.push_ctu_inner(placed).map_err(|e| e.in_picture(poc))
+    }
+
+    fn push_ctu_inner(&mut self, placed: &PlacedInterCtu<'_>) -> Result<(), ReconError> {
         let slice = self.slice;
         let params = self.params;
         let refs = self.refs;
@@ -1023,11 +1108,21 @@ impl<'a> PictureReconstructor<'a> {
         // per the §8.3.1 "the current decoded picture is marked as used
         // for long-term reference" clause — reads as a long-term
         // reference.
+        // A reference sharing the current POC that is not the current
+        // picture is an inter-layer reference picture: it resolves to its
+        // layer's unique identity (`inter_layer_ref_identity`), so two
+        // reference layers of one access unit stay distinct pictures.
         let ref_poc = |list: usize, ref_idx: i32| {
             if refs.is_curr_pic(list, ref_idx) {
                 slice.curr_poc
             } else {
-                refs.ref_poc(list, ref_idx)
+                match refs.entry(list, ref_idx) {
+                    Some(e) if e.poc == slice.curr_poc => {
+                        crate::motion::inter_layer_ref_identity(e.layer_id)
+                    }
+                    Some(e) => e.poc,
+                    None => i32::MIN,
+                }
             }
         };
         let ref_long_term = |list: usize, ref_idx: i32| {
@@ -1041,13 +1136,14 @@ impl<'a> PictureReconstructor<'a> {
                 .is_some_and(|e| e.marking == crate::dpb::Marking::ShortTerm)
         };
         // A reference of the collocated picture whose POC equals the
-        // collocated picture's own POC is a same-access-unit reference:
-        // the Annex F/G/H inter-layer reference picture (marked "used for
-        // long-term reference", G.8.1.3) or the SCC current picture
-        // (§8.3.1 long-term) — both long-term for the §8.5.3.2.9 scaling
-        // gate.
+        // collocated picture's own POC is a same-access-unit reference
+        // (the SCC current picture, §8.3.1 long-term), and an
+        // inter-layer identity names an Annex F/G/H inter-layer reference
+        // picture (marked "used for long-term reference", G.8.1.3) —
+        // both long-term for the §8.5.3.2.9 scaling gate.
         let col_poc = slice.col_poc;
-        let col_ref_long_term = move |poc: i32| poc == col_poc;
+        let col_ref_long_term =
+            move |poc: i32| poc == col_poc || crate::motion::is_inter_layer_ref_identity(poc);
         let is_curr_pic = |list: usize, ref_idx: i32| refs.is_curr_pic(list, ref_idx);
         let mv_ctx = PuMvContext {
             curr_poc: slice.curr_poc,
@@ -1185,6 +1281,195 @@ impl<'a> PictureReconstructor<'a> {
     }
 }
 
+/// The row-progressive §8.7 filter state of a whole-picture
+/// [`PictureReconstructor`] (frame threading).
+#[derive(Debug, Default)]
+pub(crate) struct RowFilterState {
+    sao: crate::sao::SaoRowFilter,
+    /// §8.7.2.5.4 / §8.7.3.1 suppression cells scanned so far (the
+    /// rows of the CTB rows filtered) and whether one is set.
+    nf_scanned: usize,
+    nf_any: bool,
+    /// Plane lines SAO-filtered so far (luma, Cb, Cr).
+    sao_done: [usize; 3],
+    /// The static parts of the §8.7.3.2 boundary gates (tile ids, tile
+    /// scan); the per-CTB slice maps are refreshed per row.
+    boundaries: Option<crate::sao::SaoBoundaries>,
+}
+
+impl PictureReconstructor<'_> {
+    /// The motion field built so far.
+    pub(crate) fn field(&self) -> &MotionField {
+        &self.field
+    }
+
+    /// The §8.7 filters for CTB row `r` once every CTU of rows `..= r`
+    /// is reconstructed and its unfiltered last line is kept for row `r
+    /// + 1`'s intra prediction ([`Self::save_unfiltered_last_line`]):
+    /// deblock row `r`'s vertical then horizontal edges (the latter
+    /// reach three lines into row `r − 1`), then SAO every line whose
+    /// three-line window is deblocking-final — all but row `r`'s last
+    /// four. Returns the number of final luma lines. The edges, QP cells,
+    /// suppression flags and slice maps read are those of the rows the
+    /// whole-picture pass would read, so the samples equal
+    /// [`filter_picture`]'s.
+    pub(crate) fn filter_ctb_row(&mut self, r: usize, st: &mut RowFilterState) -> usize {
+        let slice = self.slice;
+        let ctb = 1usize << slice.ctb_log2_size_y;
+        let (pw, ph) = self.pic.plane_dims(Plane::Luma);
+        let w4 = pw.div_ceil(4);
+        // As the whole-picture pass, the suppression map only when a
+        // cell is set (the same output, faster without): scan the cells
+        // of the rows reconstructed since the last call.
+        let upto = (((r + 1) * ctb).div_ceil(4) * w4).min(self.no_filter_cells.len());
+        if !st.nf_any && upto > st.nf_scanned {
+            st.nf_any = self.no_filter_cells[st.nf_scanned..upto]
+                .iter()
+                .any(|&b| b != 0);
+        }
+        st.nf_scanned = st.nf_scanned.max(upto);
+        if slice.deblock_enabled
+            && let Some(dparams) = self.edges.params()
+        {
+            let (qp_cells, _) = self
+                .ctx
+                .qp_cells()
+                .expect("the picture reconstructor initializes the QP map");
+            let no_filter = st.nf_any.then_some(crate::deblock::NoFilterMap {
+                cells: &self.no_filter_cells,
+                w_cells: w4,
+            });
+            let qp_map = crate::deblock::QpMap {
+                cells: qp_cells,
+                w_cells: w4,
+            };
+            let (y0, y1) = ((r * ctb).min(ph), ((r + 1) * ctb).min(ph));
+            for edge in [
+                crate::deblock::EdgeType::Vertical,
+                crate::deblock::EdgeType::Horizontal,
+            ] {
+                crate::deblock::deblock_rows_edges(
+                    &mut self.pic,
+                    &self.edges,
+                    &dparams,
+                    qp_map,
+                    no_filter.as_ref(),
+                    edge,
+                    y0,
+                    y1,
+                );
+            }
+        }
+        // SAO every line whose window is deblocking-final now: all but
+        // the last four luma lines of row `r` (the next row's
+        // horizontal edges still reach three of them), the whole rest
+        // of the picture after its last row.
+        let last = r + 1 >= ph.div_ceil(ctb);
+        let luma_final = if last {
+            ph
+        } else {
+            ((r + 1) * ctb).min(ph) - 4
+        };
+        self.sao_lines(luma_final, st);
+        luma_final
+    }
+
+    /// Keep CTB row `r`'s unfiltered last line (every plane) for the
+    /// §8.4.4.2 reference samples of row `r + 1`, so row `r` may be
+    /// deblocked before row `r + 1` is reconstructed.
+    pub(crate) fn save_unfiltered_last_line(&mut self, r: usize) {
+        let ctb = 1usize << self.slice.ctb_log2_size_y;
+        let mut lines = self.ctx.take_unfiltered_above().unwrap_or_default();
+        let chroma = self.params.chroma_array_type != 0;
+        for (pi, plane) in [Plane::Luma, Plane::Cb, Plane::Cr].into_iter().enumerate() {
+            let (_, h) = self.pic.plane_dims(plane);
+            let (y, line) = &mut lines[pi];
+            line.clear();
+            if (pi > 0 && !chroma) || h == 0 {
+                *y = usize::MAX;
+                continue;
+            }
+            let (_, lh) = self.pic.plane_dims(Plane::Luma);
+            let rows = ((r + 1) * ctb * h / lh).min(h);
+            *y = rows - 1;
+            line.extend_from_slice(self.pic.row(plane, rows - 1));
+        }
+        self.ctx.set_unfiltered_above(lines);
+    }
+
+    /// SAO each plane's lines up to luma line `luma_upto` (chroma at
+    /// `SubHeightC`), continuing where the previous call stopped.
+    fn sao_lines(&mut self, luma_upto: usize, st: &mut RowFilterState) {
+        let slice = self.slice;
+        let cat = self.params.chroma_array_type;
+        let chroma = cat != 0;
+        if !(slice.slice_sao_luma_flag || (chroma && slice.slice_sao_chroma_flag)) {
+            return;
+        }
+        let tiling = self.ctx.tiling();
+        let pic_w_ctbs = tiling.pic_width_in_ctbs_y() as usize;
+        let n_ctbs = self.slice_addr_map.len();
+        let b = st
+            .boundaries
+            .get_or_insert_with(|| crate::sao::SaoBoundaries {
+                slice_addr_of_ctb: Vec::new(),
+                tile_id_of_ctb: (0..n_ctbs as u32)
+                    .map(|rs| tiling.tile_id(tiling.ctb_addr_rs_to_ts(rs)))
+                    .collect(),
+                pic_w_ctbs,
+                ctb_log2_size_y: slice.ctb_log2_size_y,
+                across_slices: slice.filter_across_slices,
+                across_tiles: slice.filter_across_tiles,
+                filter_across_of_ctb: Some(Vec::new()),
+                ctb_ts_of_rs: Some(
+                    (0..n_ctbs as u32)
+                        .map(|rs| tiling.ctb_addr_rs_to_ts(rs))
+                        .collect(),
+                ),
+            });
+        b.slice_addr_of_ctb.clone_from(&self.slice_addr_map);
+        b.filter_across_of_ctb = Some(self.filter_across_map.clone());
+        let (pw, _) = self.pic.plane_dims(Plane::Luma);
+        let no_filter = st.nf_any.then_some(crate::deblock::NoFilterMap {
+            cells: &self.no_filter_cells,
+            w_cells: pw.div_ceil(4),
+        });
+        let ctb = 1usize << slice.ctb_log2_size_y;
+        let (sw, sh) = if chroma { sub_wh_c(cat) } else { (1, 1) };
+        let mut planes = Vec::with_capacity(3);
+        if slice.slice_sao_luma_flag {
+            planes.push(((Plane::Luma, 0usize, ctb, ctb), 1usize));
+        }
+        if chroma && slice.slice_sao_chroma_flag {
+            planes.push(((Plane::Cb, 1, ctb / sw, ctb / sh), sh));
+            planes.push(((Plane::Cr, 2, ctb / sw, ctb / sh), sh));
+        }
+        for (spec, sub_h) in planes {
+            let cidx = spec.1;
+            let upto = luma_upto / sub_h;
+            let from = st.sao_done[cidx];
+            if upto <= from {
+                continue;
+            }
+            st.sao.lines(
+                &mut self.pic,
+                spec,
+                (from, upto),
+                &self.sao_grid,
+                pic_w_ctbs,
+                Some(b),
+                no_filter.as_ref(),
+            );
+            st.sao_done[cidx] = upto;
+        }
+    }
+
+    /// The (filtered) picture and its motion field.
+    pub(crate) fn into_parts(self) -> (Picture, MotionField) {
+        (self.pic, self.field)
+    }
+}
+
 /// The owned per-picture maps of a finished (pre-filter) reconstruction
 /// — what [`PictureReconstructor::into_filter_inputs`] hands to a
 /// [`filter_picture`] call that runs the filters row-parallel.
@@ -1195,7 +1480,7 @@ pub struct OwnedFilterInputs {
     /// Per-4×4 `QpY`.
     pub qp_cells: Vec<i8>,
     /// Per-4×4 §8.7.2.5.4 / §8.7.3.1 suppression.
-    pub no_filter: Vec<bool>,
+    pub no_filter: Vec<u8>,
     /// Per-CTB `SliceAddrRs`.
     pub slice_addr: Vec<u32>,
     /// Per-CTB loop-filter-across-slices flag.
@@ -1252,7 +1537,7 @@ pub struct FilterInputs<'a> {
     /// Per-4×4 `QpY`.
     pub qp_cells: &'a [i8],
     /// Per-4×4 §8.7.2.5.4 / §8.7.3.1 suppression.
-    pub no_filter_cells: &'a [bool],
+    pub no_filter_cells: &'a [u8],
     /// Per-CTB `SliceAddrRs`.
     pub slice_addr_map: &'a [u32],
     /// Per-CTB loop-filter-across-slices flag.
@@ -1278,13 +1563,14 @@ pub fn filter_picture(mut pic: Picture, inputs: &FilterInputs<'_>, workers: usiz
     } = *inputs;
     let (pw, _) = pic.plane_dims(Plane::Luma);
     let w4 = pw.div_ceil(4);
-    let no_filter_map = no_filter_cells
-        .iter()
-        .any(|&b| b)
-        .then_some(crate::deblock::NoFilterMap {
-            cells: no_filter_cells,
-            w_cells: w4,
-        });
+    let no_filter_map =
+        no_filter_cells
+            .iter()
+            .any(|&b| b != 0)
+            .then_some(crate::deblock::NoFilterMap {
+                cells: no_filter_cells,
+                w_cells: w4,
+            });
     let pic_w_ctbs = tiling.pic_width_in_ctbs_y() as usize;
     let n_ctbs = slice_addr_map.len();
     let sao_boundaries = crate::sao::SaoBoundaries {
@@ -1353,7 +1639,7 @@ fn reconstruct_inter_quadtree(
     refs: &RefListAccess,
     slice: &InterSliceContext,
     deblock_cus: &mut Vec<crate::deblock::DeblockCuDesc>,
-    no_filter_cells: &mut [bool],
+    no_filter_cells: &mut [u8],
     no_filter_rect: (usize, usize, usize),
     filter_across_of_ctb: &[bool],
     qt: &crate::slice_data::CodingQuadtree,
@@ -1382,7 +1668,18 @@ fn reconstruct_inter_quadtree(
         CodingQuadtree::Leaf(cu) => {
             // §8.7.2.5.4 / §8.7.3.1 — mark the CU's cells when the loop
             // filters must leave its reconstructed samples untouched.
-            if (cu.pcm_flag && slice.pcm_loop_filter_disabled) || cu.cu_transquant_bypass_flag {
+            // A palette CU keeps its samples through deblocking only
+            // (§8.7.2.5.7 / §8.7.2.5.8); SAO still applies to it.
+            let skip = if (cu.pcm_flag && slice.pcm_loop_filter_disabled)
+                || cu.cu_transquant_bypass_flag
+            {
+                crate::deblock::NO_FILTER
+            } else if cu.palette.is_some() {
+                crate::deblock::NO_DEBLOCK
+            } else {
+                0
+            };
+            if skip != 0 {
                 let n = 1usize << cu.log2_cb_size;
                 for j in (0..n).step_by(4) {
                     for i in (0..n).step_by(4) {
@@ -1392,7 +1689,7 @@ fn reconstruct_inter_quadtree(
                             continue;
                         }
                         if let Some(cell) = no_filter_cells.get_mut((gy - oy) * cols + (gx - ox)) {
-                            *cell = true;
+                            *cell = skip;
                         }
                     }
                 }
@@ -1479,10 +1776,16 @@ fn reconstruct_inter_leaf_cu(
     let n_cb_s = 1usize << cu.log2_cb_size;
     // §8.6.1 — the CU's QpY (in decode order, before anything reads the
     // QP map for this CU).
-    let cu_delta = cu
-        .transform_tree
-        .as_ref()
-        .and_then(crate::recon::first_tree_cu_qp_delta);
+    // The CU's CuQpDeltaVal: from its transform tree, or — a palette
+    // CU has none — from the delta_qp( ) inside palette_coding( )
+    // (§7.3.8.13, coded with the escape samples).
+    let cu_delta = match cu.palette.as_deref() {
+        Some(pal) => pal.cu_qp_delta.as_ref().map(|d| d.value),
+        None => cu
+            .transform_tree
+            .as_ref()
+            .and_then(crate::recon::first_tree_cu_qp_delta),
+    };
     let qp_y = ctx.derive_cu_qp(
         params,
         cu.x0 as usize,
@@ -1647,7 +1950,7 @@ fn reconstruct_inter_leaf_cu(
 /// Returns the (output) reconstructed picture.
 ///
 /// # Errors
-/// [`ReconError::InterNotSupported`] when the picture is an I picture (no
+/// [`ReconError::NoReferenceLists`] when the picture is an I picture (no
 /// reference lists were built — use the intra driver instead);
 /// [`ReconError::MissingReference`] when a used reference resolves to "no
 /// reference picture"; otherwise the per-CU reconstruction errors.
@@ -1668,14 +1971,16 @@ pub fn decode_inter_picture(
     let lists = ref_state
         .ref_pic_lists
         .clone()
-        .ok_or(ReconError::InterNotSupported)?;
+        .ok_or(ReconError::NoReferenceLists {
+            poc: ref_state.poc.val,
+        })?;
     let layer_id = header.layer_id;
     let poc = ref_state.poc;
 
     // The collocated picture's motion field for the §8.5.3.2.9 temporal MVP.
     let col_field = ref_state
         .col_pic
-        .map(|idx| &seq.dpb().entries()[idx].motion);
+        .map(|idx| &*seq.dpb().entries()[idx].motion);
 
     let refs = RefListAccess {
         lists: &lists,
@@ -1753,13 +2058,76 @@ mod tests {
         p
     }
 
+    #[test]
+    fn used_list_on_no_reference_picture_names_the_slot() {
+        let params = p_params();
+        let entries = [dpb_entry(0, Picture::new(32, 32, 1, 8, 8))];
+        let lists = RefPicLists {
+            list0: vec![None, Some(0)],
+            list1: Some(vec![Some(0)]),
+        };
+        let refs = RefListAccess {
+            lists: &lists,
+            entries: &entries,
+        };
+        let Err(err) = resolve_list(&params, &refs, (None, None), 0, true, 0, [0, 0]) else {
+            panic!("RefPicList0[0] is missing");
+        };
+        assert_eq!(
+            err,
+            ReconError::MissingReference {
+                list: 0,
+                ref_idx: 0,
+                list_len: 2,
+                poc: None,
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "RefPicList0[0] is \"no reference picture\" (the reference picture set \
+             names a picture the DPB does not hold)"
+        );
+        let err = err.in_picture(7);
+        assert!(
+            err.to_string().starts_with("picture POC 7: RefPicList0[0]"),
+            "{err}"
+        );
+        // The resolvable slots still resolve; an out-of-range index is
+        // reported as such.
+        assert!(resolve_list(&params, &refs, (None, None), 0, true, 1, [0, 0]).is_ok());
+        let Err(err) = resolve_list(&params, &refs, (None, None), 1, true, 3, [0, 0]) else {
+            panic!("ref_idx_l1 = 3 is out of range");
+        };
+        assert_eq!(
+            err.to_string(),
+            "ref_idx_l1 = 3 lies outside RefPicList1 (1 entries)"
+        );
+        // Unused lists with no picture anywhere: RefPicList0[ 0 ].
+        let empty = RefPicLists {
+            list0: vec![None],
+            list1: None,
+        };
+        let refs = RefListAccess {
+            lists: &empty,
+            entries: &[],
+        };
+        assert!(matches!(
+            resolve_list(&params, &refs, (None, None), 1, false, -1, [0, 0]),
+            Err(ReconError::MissingReference {
+                list: 0,
+                ref_idx: 0,
+                ..
+            })
+        ));
+    }
+
     fn dpb_entry(poc: i32, pic: Picture) -> DpbEntry {
         DpbEntry {
             poc,
             layer_id: 0,
             marking: Marking::ShortTerm,
             picture: pic,
-            motion: MotionField::new(32, 32),
+            motion: MotionField::new(32, 32).into(),
         }
     }
 
@@ -1791,7 +2159,7 @@ mod tests {
                         log2_trafo_size: 4,
                         last_sig_coeff_x: 0,
                         last_sig_coeff_y: 0,
-                        levels,
+                        levels: levels.into(),
                         transform_skip: false,
                         explicit_rdpcm_flag: false,
                         explicit_rdpcm_dir_flag: false,
@@ -2501,6 +2869,311 @@ mod tests {
         );
     }
 
+    /// A 16x16 palette coding unit at `(x0, y0)`: one palette entry
+    /// per component (`entry`), or — `entry == None` — an empty palette
+    /// whose every sample is an escape of quantized value `escape`.
+    fn palette_cu_16(
+        x0: u32,
+        y0: u32,
+        entry: Option<u16>,
+        escape: u16,
+        cu_qp_delta: Option<i32>,
+    ) -> CodingUnit {
+        let n = 16usize;
+        let pal = crate::palette::PaletteCu {
+            n_cbs: n,
+            palette: match entry {
+                Some(v) => [vec![v], vec![v], vec![v]],
+                None => [Vec::new(), Vec::new(), Vec::new()],
+            },
+            escape_present: entry.is_none(),
+            transpose: false,
+            index_map: vec![0; n * n],
+            escape_vals: [
+                vec![escape; n * n],
+                vec![escape; n * n],
+                vec![escape; n * n],
+            ],
+            cu_qp_delta: cu_qp_delta.map(|value| crate::binarization::CuQpDelta {
+                abs: value.unsigned_abs(),
+                sign_flag: (value != 0).then_some(u8::from(value < 0)),
+                value,
+            }),
+            cu_chroma_qp_offset: None,
+        };
+        CodingUnit {
+            x0,
+            y0,
+            log2_cb_size: 4,
+            cu_pred_mode: CuPredMode::Intra,
+            cu_transquant_bypass_flag: false,
+            part_mode: PartMode::Part2Nx2N,
+            pcm_flag: false,
+            pcm: None,
+            palette: Some(Box::new(pal)),
+            prediction_units: vec![],
+            intra_luma: vec![],
+            intra_chroma_pred_mode: vec![],
+            rqt_root_cbf: false,
+            transform_tree: None,
+        }
+    }
+
+    /// One 32x32 CTU of a P picture: the two left 16x16 quadrants are
+    /// `left(x0, y0)`, the two right ones inter merge CUs copying the
+    /// reference.
+    fn left_right_ctu(
+        left: impl Fn(u32, u32) -> CodingUnit,
+        sao: Option<crate::slice_data::SaoCtbParams>,
+    ) -> crate::slice_data::CodingTreeUnit {
+        let inter = |x0: u32, y0: u32| {
+            let mut c = inter_cu_16(merge_pu(0), None);
+            c.x0 = x0;
+            c.y0 = y0;
+            c
+        };
+        crate::slice_data::CodingTreeUnit {
+            sao,
+            quadtree: crate::slice_data::CodingQuadtree::Split(vec![
+                crate::slice_data::CodingQuadtree::Leaf(Box::new(left(0, 0))),
+                crate::slice_data::CodingQuadtree::Leaf(Box::new(inter(16, 0))),
+                crate::slice_data::CodingQuadtree::Leaf(Box::new(left(0, 16))),
+                crate::slice_data::CodingQuadtree::Leaf(Box::new(inter(16, 16))),
+            ]),
+        }
+    }
+
+    fn decode_one_ctu(
+        ctu: &crate::slice_data::CodingTreeUnit,
+        slice: &InterSliceContext,
+        ref_luma: i32,
+    ) -> Picture {
+        let params = p_params();
+        let entries = vec![dpb_entry(0, flat_ref(ref_luma, 128))];
+        let lists = RefPicLists {
+            list0: vec![Some(0)],
+            list1: None,
+        };
+        let refs = RefListAccess {
+            lists: &lists,
+            entries: &entries,
+        };
+        let placed = vec![PlacedInterCtu {
+            x_ctb: 0,
+            y_ctb: 0,
+            slice_addr_rs: 0,
+            filter_across_slices: true,
+            ctu,
+        }];
+        let tiles = crate::availability::TilingParams::single_tile();
+        reconstruct_inter_picture(32, 32, &params, slice, &tiles, &placed, &refs, None)
+            .unwrap()
+            .0
+    }
+
+    /// §8.7.2.5.7 / §8.7.2.5.8: deblocking leaves the samples of a
+    /// palette coding unit untouched (`nDp` / `nDq` = 0 on its side, the
+    /// other side of the edge is still filtered) — and §8.7.3.1 names
+    /// no such exception, so SAO still modifies them.
+    #[test]
+    fn palette_cu_is_kept_by_deblocking_but_not_by_sao() {
+        let palette = |x0, y0| palette_cu_16(x0, y0, Some(128), 0, None);
+        let mut slice = p_slice_ctx();
+        slice.deblock_enabled = true;
+        let pic = decode_one_ctu(&left_right_ctu(palette, None), &slice, 140);
+        for y in 0..32 {
+            for x in 0..16 {
+                assert_eq!(pic.sample(Plane::Luma, x, y), 128, "palette ({x},{y})");
+            }
+            for x in 0..8 {
+                assert_eq!(pic.sample(Plane::Cb, x, y / 2), 128, "palette Cb ({x},{y})");
+            }
+        }
+        // The inter side of the bS 2 edge at x = 16 is filtered.
+        assert!(
+            (0..32).any(|y| pic.sample(Plane::Luma, 16, y) != 140),
+            "the q side of the palette / inter edge is deblocked"
+        );
+
+        // SAO: a band offset on the palette value's band applies to the
+        // palette samples (band 128 >> 3 = 16, first offset +5).
+        let sao = crate::slice_data::SaoCtbParams {
+            merge_left: false,
+            merge_up: false,
+            components: [
+                crate::slice_data::SaoComponent {
+                    sao_type_idx: 1,
+                    offset_abs: [5, 0, 0, 0],
+                    offset_sign: [0, 0, 0, 0],
+                    band_position: 16,
+                    eo_class: 0,
+                },
+                crate::slice_data::SaoComponent::default(),
+                crate::slice_data::SaoComponent::default(),
+            ],
+        };
+        let mut slice = p_slice_ctx();
+        slice.deblock_enabled = true;
+        slice.slice_sao_luma_flag = true;
+        let pic = decode_one_ctu(&left_right_ctu(palette, Some(sao)), &slice, 200);
+        for y in 0..32 {
+            for x in 0..16 {
+                assert_eq!(
+                    pic.sample(Plane::Luma, x, y),
+                    133,
+                    "SAO on palette ({x},{y})"
+                );
+            }
+        }
+    }
+
+    /// §7.3.8.13 / §8.6.1: the `delta_qp( )` a palette coding unit
+    /// carries with its escape samples moves the unit's `QpY` in a P / B
+    /// picture as it does in an I picture — the eq. 8-77 escape scaling
+    /// runs at `Qp′Y` = slice QP + `CuQpDeltaVal`.
+    #[test]
+    fn palette_cu_qp_delta_applies_in_an_inter_picture() {
+        // Eq. 8-77 for an escape value of 4: at qP 25 (levelScale 45,
+        // shift 4) 45, at qP 23 (levelScale 72, shift 3) 36.
+        let scaled = |qp: i32| -> i32 {
+            const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+            (((4 * LEVEL_SCALE[(qp % 6) as usize]) << (qp / 6)) + 32) >> 6
+        };
+        assert_eq!((scaled(25), scaled(23)), (45, 36));
+        for (delta, want) in [
+            (None, scaled(25)),
+            (Some(0), scaled(25)),
+            (Some(-2), scaled(23)),
+        ] {
+            let escape = |x0, y0| palette_cu_16(x0, y0, None, 4, delta);
+            let pic = decode_one_ctu(&left_right_ctu(escape, None), &p_slice_ctx(), 140);
+            assert_eq!(pic.sample(Plane::Luma, 5, 5), want, "cu_qp_delta {delta:?}");
+            assert_eq!(pic.sample(Plane::Luma, 24, 8), 140, "inter quadrant");
+        }
+    }
+
+    /// The window an intra-block-copy prediction reads stands in for
+    /// the whole current picture exactly: for blocks anywhere — inside,
+    /// across every picture edge, wholly outside — and any phase, the
+    /// interpolation from the window with the window-relative vectors
+    /// equals the interpolation from the picture, in every chroma
+    /// format.
+    #[test]
+    fn curr_pic_window_predicts_as_the_whole_picture() {
+        use crate::inter_pred::{RefPlane, interp_chroma_into, interp_luma_into};
+        let (w, h) = (48usize, 40usize);
+        for cat in [1u8, 2, 3] {
+            let mut pic = Picture::new(w, h, cat, 8, 8);
+            for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                let (pw, ph) = pic.plane_dims(plane);
+                for y in 0..ph {
+                    for x in 0..pw {
+                        let v = (x * 31 + y * 17 + x * y + plane as usize * 7) % 251;
+                        pic.set_sample(plane, x, y, v as i32);
+                    }
+                }
+            }
+            let (sw, sh) = sub_wh_c(cat);
+            let params = ReconParams {
+                chroma_array_type: cat,
+                ..p_params()
+            };
+            let lists = RefPicLists {
+                list0: vec![Some(crate::dpb::CURR_PIC)],
+                list1: None,
+            };
+            let refs = RefListAccess {
+                lists: &lists,
+                entries: &[],
+            };
+            let mut cases = 0;
+            for &(x_pb, y_pb, n_pb_w, n_pb_h) in &[
+                (16usize, 16usize, 8usize, 8usize),
+                (0, 0, 16, 8),
+                (32, 24, 16, 16),
+                (40, 8, 8, 32),
+            ] {
+                for &mvx in &[0i32, -4, -64, -65, -67, 13, 36, 200, -400, -30] {
+                    for &mvy in &[0i32, -8, -62, 5, 44, 300, -300] {
+                        let rect = PuRect {
+                            x_pb,
+                            y_pb,
+                            n_pb_w,
+                            n_pb_h,
+                        };
+                        let mv = [mvx, mvy];
+                        let window = CurrPicWindow::copy(&pic, &rect, mv);
+                        let l = resolve_list(&params, &refs, (Some(&window), None), 0, true, 0, mv)
+                            .unwrap();
+                        let mv_c = derive_chroma_mv(mv, sw as i32, sh as i32);
+                        // Luma.
+                        let mut got = vec![0i32; n_pb_w * n_pb_h];
+                        let mut want = got.clone();
+                        interp_luma_into(
+                            &RefPlane::of_picture(l.ref_pic, Plane::Luma).unwrap(),
+                            x_pb as i32 + (l.mv_l[0] >> 2),
+                            y_pb as i32 + (l.mv_l[1] >> 2),
+                            l.mv_l[0] & 3,
+                            l.mv_l[1] & 3,
+                            n_pb_w,
+                            n_pb_h,
+                            8,
+                            &mut got,
+                        );
+                        interp_luma_into(
+                            &RefPlane::of_picture(&pic, Plane::Luma).unwrap(),
+                            x_pb as i32 + (mv[0] >> 2),
+                            y_pb as i32 + (mv[1] >> 2),
+                            mv[0] & 3,
+                            mv[1] & 3,
+                            n_pb_w,
+                            n_pb_h,
+                            8,
+                            &mut want,
+                        );
+                        assert_eq!(got, want, "luma, format {cat}, {rect:?} mv {mv:?}");
+                        // Chroma.
+                        let (cw, ch) = (n_pb_w / sw, n_pb_h / sh);
+                        for plane in [Plane::Cb, Plane::Cr] {
+                            let mut got = vec![0i32; cw * ch];
+                            let mut want = got.clone();
+                            interp_chroma_into(
+                                &RefPlane::of_picture(l.ref_pic, plane).unwrap(),
+                                (x_pb / sw) as i32 + (l.mv_c[0] >> 3),
+                                (y_pb / sh) as i32 + (l.mv_c[1] >> 3),
+                                l.mv_c[0] & 7,
+                                l.mv_c[1] & 7,
+                                cw,
+                                ch,
+                                8,
+                                &mut got,
+                            );
+                            interp_chroma_into(
+                                &RefPlane::of_picture(&pic, plane).unwrap(),
+                                (x_pb / sw) as i32 + (mv_c[0] >> 3),
+                                (y_pb / sh) as i32 + (mv_c[1] >> 3),
+                                mv_c[0] & 7,
+                                mv_c[1] & 7,
+                                cw,
+                                ch,
+                                8,
+                                &mut want,
+                            );
+                            assert_eq!(got, want, "{plane:?}, format {cat}, {rect:?} mv {mv:?}");
+                        }
+                        // The copy is a window, not the picture.
+                        assert!(
+                            window.picture.width_luma() <= n_pb_w + 18
+                                && window.picture.height_luma() <= n_pb_h + 18
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+            assert_eq!(cases, 4 * 10 * 7);
+        }
+    }
+
     /// §8.3 + §8.5 end-to-end inter picture cycle: an IDR reference picture
     /// is stored in the DPB, then a P picture (one 32×32 inter merge CU)
     /// decodes against it via `decode_inter_picture` — resolving
@@ -2657,10 +3330,9 @@ mod tests {
             let mut pic = Picture::new(16, 16, 1, 8, 8);
             let result =
                 reconstruct_inter_cu(&mut pic, &params, &cu, &[rect], &[motion], 26, &refs, None);
-            assert_eq!(
-                result,
-                Err(ReconError::MissingReference),
-                "L0 {l0}, L1 {l1}"
+            assert!(
+                matches!(result, Err(ReconError::MissingReference { .. })),
+                "L0 {l0}, L1 {l1}: {result:?}"
             );
         }
 
@@ -2669,7 +3341,7 @@ mod tests {
             layer_id: 0,
             marking: Marking::ShortTerm,
             picture: Picture::new(16, 16, 1, 8, 8),
-            motion: MotionField::new(16, 16),
+            motion: std::sync::Arc::new(MotionField::new(16, 16)),
         }];
         let present = RefPicLists {
             list0: vec![None],

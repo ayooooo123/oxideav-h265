@@ -125,6 +125,7 @@ impl SliceType {
 
 /// Errors that can arise while parsing a slice segment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SliceError {
     /// The RBSP ran out of bits before the header was fully parsed.
     Truncated,
@@ -1104,20 +1105,12 @@ impl PredWeightTable {
 
     fn luma_weight_value(&self, flag: bool, delta: i32) -> i32 {
         let base = 1i32 << self.luma_log2_weight_denom;
-        if flag {
-            base + delta
-        } else {
-            base
-        }
+        if flag { base + delta } else { base }
     }
 
     fn chroma_weight_value(&self, flag: bool, delta: i32) -> i32 {
         let base = 1i32 << self.chroma_log2_weight_denom();
-        if flag {
-            base + delta
-        } else {
-            base
-        }
+        if flag { base + delta } else { base }
     }
 }
 
@@ -2113,9 +2106,33 @@ impl SliceSegmentHeader {
                     }
                 }
                 ActiveShortTermRps::Empty => {
-                    // IDR or no RPS picked: `NumPicTotalCurr == 0`,
-                    // gate is statically false.
-                    (None, Some(0))
+                    // IDR or no RPS picked: no temporal term, but the
+                    // F-56 closing terms still count — an IDR of a
+                    // non-base layer predicting from two or more
+                    // inter-layer reference pictures signals
+                    // `ref_pic_lists_modification( )`.
+                    let mut inputs = NumPicTotalCurrInputs::from_used_flags(&[], &[], &[]);
+                    inputs.pps_curr_pic_ref_enabled_flag = pps
+                        .pps_scc_extension
+                        .as_ref()
+                        .is_some_and(|e| e.pps_curr_pic_ref_enabled_flag);
+                    inputs.nal_unit_type = nal_unit_type;
+                    inputs.num_active_ref_layer_pics = num_active_ref_layer_pics;
+                    inputs.multilayer_extension = layer.is_some();
+                    let npc = inputs.compute();
+                    if npc > 1 {
+                        let l0_active =
+                            num_ref_idx_l0_active_minus1.ok_or(SliceError::ValueOutOfRange {
+                                field: "num_ref_idx_l0_active_minus1",
+                                got: -1,
+                            })?;
+                        let l1_active = num_ref_idx_l1_active_minus1.unwrap_or(0);
+                        let rplm =
+                            RefPicListsModification::parse(&mut br, st, l0_active, l1_active, npc)?;
+                        (Some(rplm), Some(npc))
+                    } else {
+                        (None, Some(npc))
+                    }
                 }
                 ActiveShortTermRps::MaterializeFailed => {
                     // §7.4.8 derivation could not run (malformed
@@ -3029,7 +3046,7 @@ const HEVC_MAX_LONG_TERM_PICS_IN_SLICE: usize = 16;
 fn consume_byte_alignment(br: &mut BitReader<'_>) -> Result<usize, SliceError> {
     // alignment_bit_equal_to_one.
     let _ = br.u1()?;
-    while br.bit_pos() % 8 != 0 {
+    while !br.bit_pos().is_multiple_of(8) {
         let _ = br.u1()?;
     }
     Ok(br.bit_pos() / 8)
@@ -4457,7 +4474,7 @@ mod tests {
         fields.push((0, 1)); // chroma_weight_l0_flag[0]
         fields.push(se_codeword(5)); // delta_luma_weight_l0[0]
         fields.push(se_codeword(0)); // luma_offset_l0[0]
-                                     // Inter-slice tail
+        // Inter-slice tail
         fields.push(ue_codeword(0)); // five_minus_max_num_merge_cand
         fields.push(se_codeword(0)); // slice_qp_delta
         fields.push((1, 1)); // slice_loop_filter_across_slices_enabled_flag
@@ -4515,7 +4532,7 @@ mod tests {
         fields.push(se_codeword(-1)); // delta_chroma_offset_l1[0][0] = -1
         fields.push(se_codeword(-3)); // delta_chroma_weight_l1[0][1] = -3
         fields.push(se_codeword(0)); // delta_chroma_offset_l1[0][1] = 0
-                                     // Inter-slice tail
+        // Inter-slice tail
         fields.push(ue_codeword(0)); // five_minus_max_num_merge_cand
         fields.push(se_codeword(0)); // slice_qp_delta
         fields.push((1, 1)); // slice_loop_filter_across_slices_enabled_flag
@@ -5055,7 +5072,7 @@ mod tests {
         // flag_l0=1 declared but no bits remain for list_entry_l0[0].
         let bits: Vec<u8> = vec![1];
         let rbsp = pack_bits(&bits); // one byte: 0b1000_0000
-                                     // Restrict the reader to the first bit only.
+        // Restrict the reader to the first bit only.
         let buf = &rbsp[..0]; // zero bytes; even flag_l0 fails
         let mut br = BitReader::new(buf);
         let err = RefPicListsModification::parse(&mut br, SliceType::P, 0, 0, 4)

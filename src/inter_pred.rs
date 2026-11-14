@@ -54,7 +54,7 @@ use std::cell::RefCell;
 /// coordinates; this type clamps every access into the valid plane so the
 /// callers can index with the raw `xInt + i` / `yInt + j` offsets the
 /// equations use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct RefPlane<'a> {
     /// Row-major samples, `width * height` of them. `sample[ y * width + x ]`
     /// is the plane sample at full-sample location `( x, y )`.
@@ -64,9 +64,60 @@ pub struct RefPlane<'a> {
     width: usize,
     /// Plane height in samples.
     height: usize,
+    /// A reference picture still being decoded by a frame-thread
+    /// worker (`samples` is then empty): its published rows and the
+    /// plane index.
+    pending: Option<(&'a crate::progress::InFlightPicture, usize)>,
 }
 
+impl PartialEq for RefPlane<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.samples == other.samples
+            && self.width == other.width
+            && self.height == other.height
+            && match (self.pending, other.pending) {
+                (None, None) => true,
+                (Some((a, i)), Some((b, j))) => core::ptr::eq(a, b) && i == j,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for RefPlane<'_> {}
+
 impl<'a> RefPlane<'a> {
+    /// The `plane` of a reference picture — a finished one, or the DPB
+    /// stand-in of one still being decoded (rows read as published).
+    pub(crate) fn of_picture(
+        pic: &'a crate::picture::Picture,
+        plane: crate::picture::Plane,
+    ) -> Result<Self, InterPredError> {
+        let (w, h) = pic.plane_dims(plane);
+        match pic.pending() {
+            None => Self::new(pic.plane(plane), w, h),
+            Some(p) if p.done().is_some() => {
+                let (done, _) = p.done().expect("checked");
+                Self::new(done.plane(plane), w, h)
+            }
+            Some(p) => {
+                if w == 0 || h == 0 {
+                    return Err(InterPredError::EmptyPlane);
+                }
+                let idx = match plane {
+                    crate::picture::Plane::Luma => 0,
+                    crate::picture::Plane::Cb => 1,
+                    crate::picture::Plane::Cr => 2,
+                };
+                Ok(Self {
+                    samples: &[],
+                    width: w,
+                    height: h,
+                    pending: Some((p, idx)),
+                })
+            }
+        }
+    }
+
     /// Wraps a row-major `width * height` sample plane.
     ///
     /// # Errors
@@ -91,6 +142,7 @@ impl<'a> RefPlane<'a> {
             samples,
             width,
             height,
+            pending: None,
         })
     }
 
@@ -108,6 +160,54 @@ impl<'a> RefPlane<'a> {
         self.height
     }
 
+    /// The whole plane as one row-major slice.
+    #[inline]
+    fn flat(&self) -> Option<&'a [u16]> {
+        self.pending.is_none().then_some(self.samples)
+    }
+
+    /// Plane row `y` (`y < height`; published, for a pending plane).
+    #[inline]
+    fn row(&self, y: usize) -> &'a [u16] {
+        match self.pending {
+            None => &self.samples[y * self.width..(y + 1) * self.width],
+            Some((p, i)) => p.row(i, y),
+        }
+    }
+
+    /// [`Self::row`] remembering the last band of a pending plane (the
+    /// rows of a filter window mostly share one).
+    #[inline]
+    fn row_cached(&self, y: usize, cache: &mut Option<(usize, &'a [u16])>) -> &'a [u16] {
+        match self.pending {
+            None => &self.samples[y * self.width..(y + 1) * self.width],
+            Some((p, i)) => {
+                let (bh, w) = p.band_geom(i);
+                let b = y / bh;
+                let band = match *cache {
+                    Some((cb, s)) if cb == b => s,
+                    _ => {
+                        let s = p.band(i, b);
+                        *cache = Some((b, s));
+                        s
+                    }
+                };
+                let o = (y - b * bh) * w;
+                &band[o..o + w]
+            }
+        }
+    }
+
+    /// Make sure rows `y_from .. y_to` (clamped into the plane) are
+    /// readable: a no-op for a finished plane, a wait on the worker's
+    /// published rows for a pending one.
+    #[inline]
+    fn ensure_rows(&self, _y_from: i32, y_to: i32) {
+        if let Some((p, i)) = self.pending {
+            p.wait_plane_row(i, y_to - 1);
+        }
+    }
+
     /// Sample at full-sample location `( x, y )` with the §8.5.3.3.3
     /// `Clip3( 0, dim − 1, … )` edge extension (equations 8-222 / 8-223 /
     /// 8-239 / 8-240). `x` and `y` may be negative or past the edge.
@@ -116,7 +216,8 @@ impl<'a> RefPlane<'a> {
     pub fn at(&self, x: i32, y: i32) -> i32 {
         let xc = x.clamp(0, self.width as i32 - 1) as usize;
         let yc = y.clamp(0, self.height as i32 - 1) as usize;
-        i32::from(self.samples[yc * self.width + xc])
+        self.ensure_rows(yc as i32, yc as i32 + 1);
+        i32::from(self.row(yc)[xc])
     }
 }
 
@@ -385,9 +486,10 @@ fn gather_window(
     window.clear();
     let (pw, ph) = (plane.width as i64, plane.height as i64);
     let inside = x0 >= 0 && x0 + ww as i64 <= pw;
+    let mut band = None;
     for r in 0..wh as i64 {
         let y = (y0 + r).clamp(0, ph - 1) as usize;
-        let row = &plane.samples[y * plane.width..(y + 1) * plane.width];
+        let row = plane.row_cached(y, &mut band);
         if inside {
             let x = x0 as usize;
             window.extend_from_slice(&row[x..x + ww]);
@@ -523,14 +625,20 @@ fn interp_into<const TAPS: usize>(
         None => (i64::from(y_int), h),
     };
     let (pw, ph) = (plane.width as i64, plane.height as i64);
-    let (src, stride): (&[u16], usize) =
-        if x0 >= 0 && y0 >= 0 && x0 + ww as i64 <= pw && y0 + wh as i64 <= ph {
+    // A reference still being decoded by a frame-thread worker is read
+    // once its rows are published, through a gathered window.
+    plane.ensure_rows(y0 as i32, (y0 + wh as i64) as i32);
+    let inside = x0 >= 0 && y0 >= 0 && x0 + ww as i64 <= pw && y0 + wh as i64 <= ph;
+    let (src, stride): (&[u16], usize) = match plane.flat() {
+        Some(flat) if inside => {
             let start = y0 as usize * plane.width + x0 as usize;
-            (&plane.samples[start..], plane.width)
-        } else {
+            (&flat[start..], plane.width)
+        }
+        _ => {
             gather_window(plane, x0, y0, ww, wh, &mut scratch.window);
             (&scratch.window, ww)
-        };
+        }
+    };
     // A sample of at most 15 bits is the same value as `i16`: up to
     // 12-bit samples every multiplicand is an exact `i16` (the samples,
     // the taps, each horizontal result `>> shift1`), multiplied into
@@ -1334,6 +1442,536 @@ fn chroma_prediction<'w, 'a>(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Block interpolation into caller buffers
+// ---------------------------------------------------------------------------
+
+/// §8.5.3.3.3.2 into a caller buffer: the `n_pb_w × n_pb_h`
+/// intermediate luma prediction at `( x_int, y_int )` / `( x_frac,
+/// y_frac )` (the inputs are not validated — the motion-vector split
+/// always yields in-range fractions).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn interp_luma_into(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    n_pb_w: usize,
+    n_pb_h: usize,
+    bit_depth: u8,
+    out: &mut [i32],
+) {
+    let kernel = |f: i32| (f != 0).then(|| &LUMA_FILTER[f as usize]);
+    with_scratch(|s| {
+        interp_into(
+            plane,
+            x_int,
+            y_int,
+            kernel(x_frac),
+            kernel(y_frac),
+            n_pb_w,
+            bit_depth,
+            &mut s.work.interp,
+            &mut out[..n_pb_w * n_pb_h],
+        );
+    });
+}
+
+/// §8.5.3.3.3.3 into a caller buffer (see [`interp_luma_into`]).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn interp_chroma_into(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    block_w: usize,
+    block_h: usize,
+    bit_depth: u8,
+    out: &mut [i32],
+) {
+    let kernel = |f: i32| (f != 0).then(|| &CHROMA_FILTER[f as usize]);
+    with_scratch(|s| {
+        interp_into(
+            plane,
+            x_int,
+            y_int,
+            kernel(x_frac),
+            kernel(y_frac),
+            block_w,
+            bit_depth,
+            &mut s.work.interp,
+            &mut out[..block_w * block_h],
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The block filters at 16-bit intermediate precision
+// ---------------------------------------------------------------------------
+
+/// Whether the intermediate prediction samples of a `bit_depth`
+/// picture fit the biased 16-bit form of [`MID_BIAS`]: with `shift1 =
+/// BitDepth − 8` (up to 12 bits) a one-dimensional stage of in-range
+/// samples lies in `−24 · 2^8 ..= 88 · 2^8` (the negative / positive
+/// tap sums of the widest filter), the second stage of a
+/// two-dimensional phase in `−16896 ..= 33278`, and the full-sample
+/// value `A << ( 14 − BitDepth )` below `2^14`; deeper pictures clamp
+/// `shift1` at 4 and need the wide arrays.
+#[inline]
+pub(crate) fn mid_fits_16(bit_depth: u8) -> bool {
+    bit_depth <= 12
+}
+
+/// The 16-bit intermediate arrays store `predSample − MID_BIAS`: the
+/// two-dimensional phases reach past `i16::MAX` (see
+/// [`mid_fits_16`]) but never past `MID_BIAS + i16::MAX`.
+pub(crate) const MID_BIAS: i32 = 8192;
+
+/// Per-thread scratch of the 16-bit block filters.
+#[derive(Default)]
+struct InterpScratch16 {
+    window: Vec<u16>,
+    rows: Vec<i16>,
+}
+
+thread_local! {
+    static INTERP_SCRATCH16: core::cell::RefCell<InterpScratch16> =
+        core::cell::RefCell::new(InterpScratch16::default());
+}
+
+/// [`interp_luma_into`] into 16-bit intermediate samples (the same
+/// values less [`MID_BIAS`]; `bit_depth` must satisfy [`mid_fits_16`]
+/// and the plane's samples lie within the bit depth, as every decoded
+/// picture's do).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interp_luma_into16(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    n_pb_w: usize,
+    n_pb_h: usize,
+    bit_depth: u8,
+    out: &mut [i16],
+) {
+    interp_block16::<8>(
+        plane,
+        x_int,
+        y_int,
+        &LUMA_FILTER[x_frac as usize].map(i32::from),
+        &LUMA_FILTER[y_frac as usize].map(i32::from),
+        (x_frac == 0, y_frac == 0),
+        n_pb_w,
+        n_pb_h,
+        bit_depth,
+        out,
+    );
+}
+
+/// [`interp_chroma_into`] into 16-bit intermediate samples (see
+/// [`interp_luma_into16`]).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interp_chroma_into16(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    block_w: usize,
+    block_h: usize,
+    bit_depth: u8,
+    out: &mut [i16],
+) {
+    interp_block16::<4>(
+        plane,
+        x_int,
+        y_int,
+        &CHROMA_FILTER[x_frac as usize].map(i32::from),
+        &CHROMA_FILTER[y_frac as usize].map(i32::from),
+        (x_frac == 0, y_frac == 0),
+        block_w,
+        block_h,
+        bit_depth,
+        out,
+    );
+}
+
+/// [`interp_into`] with 16-bit intermediate samples (`out` holds
+/// `predSample − MID_BIAS`). At 8 bits the one-dimensional stages also
+/// accumulate in 16 bits: `shift1` is 0 and a tap sum of 8-bit samples
+/// lies in `−24 · 255 ..= 88 · 255`, so the wrapping 16-bit sum is the
+/// exact one.
+#[allow(clippy::too_many_arguments)]
+fn interp_block16<const TAPS: usize>(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    hk: &[i32; TAPS],
+    vk: &[i32; TAPS],
+    (fx0, fy0): (bool, bool),
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    out: &mut [i16],
+) {
+    debug_assert!(mid_fits_16(bit_depth));
+    let shift1 = interp_shift1(bit_depth);
+    let shift3 = interp_shift3(bit_depth);
+    let narrow = bit_depth == 8;
+    let hk16: [i16; TAPS] = core::array::from_fn(|t| hk[t] as i16);
+    let vk16: [i16; TAPS] = core::array::from_fn(|t| vk[t] as i16);
+    let half = TAPS / 2 - 1;
+    let ww = w + TAPS - 1;
+    let wh = h + TAPS - 1;
+    let x0 = x_int - half as i32;
+    let y0 = y_int - half as i32;
+    INTERP_SCRATCH16.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let InterpScratch16 { window, rows } = &mut *scratch;
+        let inside = x0 >= 0
+            && y0 >= 0
+            && x0 as usize + ww <= plane.width
+            && y0 as usize + wh <= plane.height;
+        plane.ensure_rows(y0, y0 + wh as i32);
+        let (src, stride, base): (&[u16], usize, usize) = match (inside, plane.flat()) {
+            (true, Some(flat)) => (flat, plane.width, y0 as usize * plane.width + x0 as usize),
+            _ => {
+                window.clear();
+                window.reserve(ww * wh);
+                let pw = plane.width as i32;
+                let mut band = None;
+                for j in 0..wh as i32 {
+                    let row = plane.row_cached(
+                        (y0 + j).clamp(0, plane.height as i32 - 1) as usize,
+                        &mut band,
+                    );
+                    if x0 >= 0 && x0 + ww as i32 <= pw {
+                        window.extend_from_slice(&row[x0 as usize..x0 as usize + ww]);
+                    } else {
+                        window.extend(
+                            (0..ww as i32).map(|i| row[(x0 + i).clamp(0, pw - 1) as usize]),
+                        );
+                    }
+                }
+                (&window[..], ww, 0)
+            }
+        };
+        let out = &mut out[..w * h];
+        let bias = MID_BIAS as i16;
+        // One horizontal row at the picture's depth, less `sub`.
+        let hrow = |s: usize, o: &mut [i16], sub: i16| {
+            if narrow {
+                hpass_narrow::<TAPS>(&src[s..s + ww], &hk16, sub, o);
+            } else {
+                hpass_mid::<TAPS>(&src[s..s + ww], hk, shift1, sub, o);
+            }
+        };
+        match (fx0, fy0) {
+            (true, true) => {
+                for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                    let s = base + (y + half) * stride + half;
+                    for (d, &v) in o.iter_mut().zip(&src[s..s + w]) {
+                        *d = ((v << shift3) as i16).wrapping_sub(bias);
+                    }
+                }
+            }
+            (false, true) => {
+                for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                    hrow(base + (y + half) * stride, o, bias);
+                }
+            }
+            (true, false) => {
+                for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                    let r: [&[u16]; TAPS] = core::array::from_fn(|t| {
+                        let s = base + (y + t) * stride + half;
+                        &src[s..s + w]
+                    });
+                    if narrow {
+                        vpass_narrow::<TAPS>(r, &vk16, bias, o);
+                    } else {
+                        vpass_mid::<TAPS, u16>(r, vk, shift1, MID_BIAS, o);
+                    }
+                }
+            }
+            (false, false) => {
+                rows.clear();
+                rows.resize(w * wh, 0);
+                for (j, r) in rows.chunks_exact_mut(w).enumerate() {
+                    hrow(base + j * stride, r, 0);
+                }
+                for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                    let r: [&[i16]; TAPS] =
+                        core::array::from_fn(|t| &rows[(y + t) * w..(y + t + 1) * w]);
+                    vpass_mid::<TAPS, i16>(r, vk, 6, MID_BIAS, o);
+                }
+            }
+        }
+    });
+}
+
+/// Lanes per step of the 16-bit row kernels: the rows are filtered
+/// eight samples at a time over fixed-size arrays (straight-line
+/// vector code — no trip count, no overlap test), the remainder one
+/// sample at a time.
+const LANES: usize = 8;
+
+/// One horizontal filter row with a 16-bit result less `sub` (the 32-bit sum fits
+/// after `>> shift1`).
+#[inline(always)]
+fn hpass_mid<const TAPS: usize>(
+    src: &[u16],
+    k: &[i32; TAPS],
+    shift1: i32,
+    sub: i16,
+    out: &mut [i16],
+) {
+    let w = out.len();
+    let src = &src[..w + TAPS - 1];
+    let (blocks, tail) = out.as_chunks_mut::<LANES>();
+    for (b, o) in blocks.iter_mut().enumerate() {
+        let x = b * LANES;
+        let mut acc = [0i32; LANES];
+        for (t, &kt) in k.iter().enumerate() {
+            let s: &[u16; LANES] = src[x + t..x + t + LANES].try_into().expect("lanes");
+            for (a, &v) in acc.iter_mut().zip(s) {
+                *a += kt * i32::from(v);
+            }
+        }
+        for (d, &a) in o.iter_mut().zip(&acc) {
+            *d = ((a >> shift1) as i16).wrapping_sub(sub);
+        }
+    }
+    let x0 = w - tail.len();
+    for (i, d) in tail.iter_mut().enumerate() {
+        let mut acc = 0i32;
+        for (t, &kt) in k.iter().enumerate() {
+            acc += kt * i32::from(src[x0 + i + t]);
+        }
+        *d = ((acc >> shift1) as i16).wrapping_sub(sub);
+    }
+}
+
+/// One horizontal filter row of 8-bit samples, summed in 16 bits, less
+/// `sub`.
+#[inline(always)]
+fn hpass_narrow<const TAPS: usize>(src: &[u16], k: &[i16; TAPS], sub: i16, out: &mut [i16]) {
+    let w = out.len();
+    let src = &src[..w + TAPS - 1];
+    let (blocks, tail) = out.as_chunks_mut::<LANES>();
+    for (b, o) in blocks.iter_mut().enumerate() {
+        let x = b * LANES;
+        let mut acc = [0i16; LANES];
+        for (t, &kt) in k.iter().enumerate() {
+            let s: &[u16; LANES] = src[x + t..x + t + LANES].try_into().expect("lanes");
+            for (a, &v) in acc.iter_mut().zip(s) {
+                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
+            }
+        }
+        for (d, &a) in o.iter_mut().zip(&acc) {
+            *d = a.wrapping_sub(sub);
+        }
+    }
+    let x0 = w - tail.len();
+    for (i, d) in tail.iter_mut().enumerate() {
+        let mut acc = 0i16;
+        for (t, &kt) in k.iter().enumerate() {
+            acc = acc.wrapping_add(kt.wrapping_mul(src[x0 + i + t] as i16));
+        }
+        *d = acc.wrapping_sub(sub);
+    }
+}
+
+/// One vertical filter row with a 16-bit result less `sub`.
+#[inline(always)]
+fn vpass_mid<const TAPS: usize, T: Copy + Into<i32>>(
+    rows: [&[T]; TAPS],
+    k: &[i32; TAPS],
+    shift: i32,
+    sub: i32,
+    out: &mut [i16],
+) {
+    let w = out.len();
+    let rows: [&[T]; TAPS] = core::array::from_fn(|t| &rows[t][..w]);
+    let (blocks, tail) = out.as_chunks_mut::<LANES>();
+    for (b, o) in blocks.iter_mut().enumerate() {
+        let x = b * LANES;
+        let mut acc = [0i32; LANES];
+        for (r, &kt) in rows.iter().zip(k) {
+            let s: &[T; LANES] = r[x..x + LANES].try_into().expect("lanes");
+            for (a, &v) in acc.iter_mut().zip(s) {
+                *a += kt * v.into();
+            }
+        }
+        for (d, &a) in o.iter_mut().zip(&acc) {
+            *d = ((a >> shift) - sub) as i16;
+        }
+    }
+    let x0 = w - tail.len();
+    for (i, d) in tail.iter_mut().enumerate() {
+        let mut acc = 0i32;
+        for (r, &kt) in rows.iter().zip(k) {
+            acc += kt * r[x0 + i].into();
+        }
+        *d = ((acc >> shift) - sub) as i16;
+    }
+}
+
+/// One vertical filter row over rows of 8-bit samples, summed in 16
+/// bits, less `sub`.
+#[inline(always)]
+fn vpass_narrow<const TAPS: usize>(
+    rows: [&[u16]; TAPS],
+    k: &[i16; TAPS],
+    sub: i16,
+    out: &mut [i16],
+) {
+    let w = out.len();
+    let rows: [&[u16]; TAPS] = core::array::from_fn(|t| &rows[t][..w]);
+    let (blocks, tail) = out.as_chunks_mut::<LANES>();
+    for (b, o) in blocks.iter_mut().enumerate() {
+        let x = b * LANES;
+        let mut acc = [0i16; LANES];
+        for (r, &kt) in rows.iter().zip(k) {
+            let s: &[u16; LANES] = r[x..x + LANES].try_into().expect("lanes");
+            for (a, &v) in acc.iter_mut().zip(s) {
+                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
+            }
+        }
+        for (d, &a) in o.iter_mut().zip(&acc) {
+            *d = a.wrapping_sub(sub);
+        }
+    }
+    let x0 = w - tail.len();
+    for (i, d) in tail.iter_mut().enumerate() {
+        let mut acc = 0i16;
+        for (r, &kt) in rows.iter().zip(k) {
+            acc = acc.wrapping_add(kt.wrapping_mul(r[x0 + i] as i16));
+        }
+        *d = acc.wrapping_sub(sub);
+    }
+}
+
+/// One separable 8-tap luma sample at fractional offset `( x_frac, y_frac )`,
+/// centred on integer location `( x_int, y_int )` (§8.5.3.3.3.2).
+///
+/// Returns the intermediate sample value (`>> shift1` / `>> shift2`, or
+/// `A << shift3` for the full-pel `( 0, 0 )` corner) at the
+/// `14 − BitDepthY`-bit internal precision — not yet clipped.
+///
+/// The per-sample form of the equations; the block filters below run
+/// the same arithmetic separably and are pinned against it.
+#[cfg(test)]
+fn interp_luma_sample(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    bit_depth: u8,
+) -> i32 {
+    let shift1 = interp_shift1(bit_depth);
+    let shift3 = interp_shift3(bit_depth);
+
+    // Full-pel: A << shift3 (Table 8-8, xFracL == yFracL == 0).
+    if x_frac == 0 && y_frac == 0 {
+        return plane.at(x_int, y_int) << shift3;
+    }
+
+    let hk = &LUMA_FILTER[x_frac as usize].map(i32::from);
+    let vk = &LUMA_FILTER[y_frac as usize].map(i32::from);
+
+    if y_frac == 0 {
+        // Horizontal-only (a / b / c): >> shift1.
+        let mut acc = 0i32;
+        for (t, &c) in hk.iter().enumerate() {
+            acc += c * plane.at(x_int - 3 + t as i32, y_int);
+        }
+        return acc >> shift1;
+    }
+
+    if x_frac == 0 {
+        // Vertical-only (d / h / n): >> shift1.
+        let mut acc = 0i32;
+        for (t, &c) in vk.iter().enumerate() {
+            acc += c * plane.at(x_int, y_int - 3 + t as i32);
+        }
+        return acc >> shift1;
+    }
+
+    // Two-dimensional (e/i/p, f/j/q, g/k/r): horizontal pass at >> shift1
+    // over rows j = −3..4, then a vertical pass at >> shift2 = 6.
+    let mut acc = 0i32;
+    for (vt, &cv) in vk.iter().enumerate() {
+        let row = y_int - 3 + vt as i32;
+        let mut h = 0i32;
+        for (ht, &ch) in hk.iter().enumerate() {
+            h += ch * plane.at(x_int - 3 + ht as i32, row);
+        }
+        acc += cv * (h >> shift1);
+    }
+    acc >> 6
+}
+
+/// One separable 4-tap chroma sample at eighth-pel offset
+/// `( x_frac, y_frac )`, centred on integer location `( x_int, y_int )`
+/// (§8.5.3.3.3.3). Returns the intermediate-precision value (not clipped).
+#[cfg(test)]
+fn interp_chroma_sample(
+    plane: &RefPlane<'_>,
+    x_int: i32,
+    y_int: i32,
+    x_frac: i32,
+    y_frac: i32,
+    bit_depth: u8,
+) -> i32 {
+    let shift1 = interp_shift1(bit_depth);
+    let shift3 = interp_shift3(bit_depth);
+
+    if x_frac == 0 && y_frac == 0 {
+        return plane.at(x_int, y_int) << shift3;
+    }
+
+    let hk = &CHROMA_FILTER[x_frac as usize].map(i32::from);
+    let vk = &CHROMA_FILTER[y_frac as usize].map(i32::from);
+
+    if y_frac == 0 {
+        // Horizontal-only (aX, equations 8-241..8-247): >> shift1.
+        let mut acc = 0i32;
+        for (t, &c) in hk.iter().enumerate() {
+            acc += c * plane.at(x_int - 1 + t as i32, y_int);
+        }
+        return acc >> shift1;
+    }
+
+    if x_frac == 0 {
+        // Vertical-only (Xa, equations 8-248..8-254): >> shift1.
+        let mut acc = 0i32;
+        for (t, &c) in vk.iter().enumerate() {
+            acc += c * plane.at(x_int, y_int - 1 + t as i32);
+        }
+        return acc >> shift1;
+    }
+
+    // Two-dimensional (XY, equations 8-255..8-261): horizontal pass at
+    // >> shift1 over rows i = −1..2, then a vertical pass at >> shift2 = 6.
+    let mut acc = 0i32;
+    for (vt, &cv) in vk.iter().enumerate() {
+        let row = y_int - 1 + vt as i32;
+        let mut h = 0i32;
+        for (ht, &ch) in hk.iter().enumerate() {
+            h += ch * plane.at(x_int - 1 + ht as i32, row);
+        }
+        acc += cv * (h >> shift1);
+    }
+    acc >> 6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1778,5 +2416,143 @@ mod tests {
             predict_inter_pu(&l0, &none, &zero),
             Err(InterPredError::EmptyBlock)
         );
+    }
+
+    /// The separable block filters equal the per-sample equations at
+    /// every phase, bit depth and window position — inside the plane
+    /// and hanging over every edge (the `Clip3` extension).
+    #[test]
+    fn block_filters_match_per_sample_equations() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for bit_depth in [8u8, 10, 12] {
+            let (pw, ph) = (37usize, 29usize);
+            let max = (1u32 << bit_depth) - 1;
+            let samples: Vec<u16> = (0..pw * ph).map(|_| (rnd() & max) as u16).collect();
+            let plane = RefPlane::new(&samples, pw, ph).unwrap();
+            for _ in 0..400 {
+                let (w, h) = (1 + (rnd() % 16) as usize, 1 + (rnd() % 16) as usize);
+                let x = (rnd() % 70) as i32 - 20;
+                let y = (rnd() % 60) as i32 - 20;
+                let (fx, fy) = ((rnd() % 4) as i32, (rnd() % 4) as i32);
+                let blk = interp_luma_block(&plane, x, y, fx, fy, w, h, bit_depth).unwrap();
+                for j in 0..h {
+                    for i in 0..w {
+                        let want = interp_luma_sample(
+                            &plane,
+                            x + i as i32,
+                            y + j as i32,
+                            fx,
+                            fy,
+                            bit_depth,
+                        );
+                        assert_eq!(blk[j * w + i], want, "luma {fx},{fy} at {x},{y}");
+                    }
+                }
+                let (fx, fy) = ((rnd() % 8) as i32, (rnd() % 8) as i32);
+                let blk = interp_chroma_block(&plane, x, y, fx, fy, w, h, bit_depth).unwrap();
+                for j in 0..h {
+                    for i in 0..w {
+                        let want = interp_chroma_sample(
+                            &plane,
+                            x + i as i32,
+                            y + j as i32,
+                            fx,
+                            fy,
+                            bit_depth,
+                        );
+                        assert_eq!(blk[j * w + i], want, "chroma {fx},{fy} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chroma flat plane interpolates to the constant value (each 4-tap
+    /// kernel sums to 64) for all 8x8 eighth-pel phases.
+    /// The 16-bit block filters produce the 32-bit filters' samples at
+    /// every depth they serve, phase and block position (inside the
+    /// plane and across every edge).
+    #[test]
+    fn mid16_filters_match_the_wide_filters() {
+        let (pw, ph) = (40usize, 36usize);
+        let mut saw_past_i16 = false;
+        for bd in [8u8, 9, 10, 12] {
+            let max = (1u32 << bd) - 1;
+            let mut seed = 0x1234_5678u32 ^ u32::from(bd);
+            for pattern in 0..2 {
+                // Pattern 0: runs of saturation, zero and noise. Pattern 1:
+                // saturated where the half-sample taps of the two axes
+                // agree in sign, zero elsewhere — the picture that drives a
+                // two-dimensional phase to its extremes (past `i16::MAX`
+                // before the bias).
+                const POSITIVE_TAP: [bool; 8] =
+                    [false, true, false, true, true, false, true, false];
+                let samples: Vec<u16> = (0..pw * ph)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        if pattern == 1 {
+                            let (x, y) = (i % pw, i / pw);
+                            return if POSITIVE_TAP[x % 8] == POSITIVE_TAP[y % 8] {
+                                max as u16
+                            } else {
+                                0
+                            };
+                        }
+                        match (i / 7) % 3 {
+                            0 => max as u16,
+                            1 => 0,
+                            _ => ((seed >> 8) % (max + 1)) as u16,
+                        }
+                    })
+                    .collect();
+                let plane = RefPlane::new(&samples, pw, ph).unwrap();
+                for &(x, y, w, h) in &[
+                    (11, 11, 8, 8),
+                    (19, 3, 16, 16),
+                    (8i32, 8i32, 16usize, 8usize),
+                    (-5, -3, 8, 8),
+                    (30, 28, 16, 16),
+                    (0, 20, 4, 8),
+                    (36, 0, 8, 4),
+                ] {
+                    for fy in 0..4 {
+                        for fx in 0..4 {
+                            let mut want = vec![0i32; w * h];
+                            let mut got = vec![0i16; w * h];
+                            interp_luma_into(&plane, x, y, fx, fy, w, h, bd, &mut want);
+                            interp_luma_into16(&plane, x, y, fx, fy, w, h, bd, &mut got);
+                            assert!(
+                                want.iter()
+                                    .zip(&got)
+                                    .all(|(&a, &b)| a == i32::from(b) + MID_BIAS),
+                                "luma bd {bd} ({x},{y}) {w}x{h} phase ({fx},{fy})"
+                            );
+                            saw_past_i16 |= want.iter().any(|&a| a > i32::from(i16::MAX));
+                        }
+                    }
+                    for fy in 0..8 {
+                        for fx in 0..8 {
+                            let mut want = vec![0i32; w * h];
+                            let mut got = vec![0i16; w * h];
+                            interp_chroma_into(&plane, x, y, fx, fy, w, h, bd, &mut want);
+                            interp_chroma_into16(&plane, x, y, fx, fy, w, h, bd, &mut got);
+                            assert!(
+                                want.iter()
+                                    .zip(&got)
+                                    .all(|(&a, &b)| a == i32::from(b) + MID_BIAS),
+                                "chroma bd {bd} ({x},{y}) {w}x{h} phase ({fx},{fy})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_past_i16, "the extreme picture exceeds 16 signed bits");
     }
 }

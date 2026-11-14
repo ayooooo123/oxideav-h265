@@ -43,15 +43,15 @@
 //! in the PPS), so a conforming decoder's output equals the encoder's
 //! reconstruction exactly — pinned by the roundtrip tests.
 
-use crate::binarization::intra_luma_cand_mode_list;
 use crate::binarization::PartMode;
+use crate::binarization::intra_luma_cand_mode_list;
 use crate::binarization::{cbf_cb_ctx_inc, cbf_cr_ctx_inc, cbf_luma_ctx_inc};
 use crate::cabac::init_type;
 use crate::ctx_init::SliceContexts;
 use crate::encoder::bitwriter::BitWriter;
 use crate::encoder::cabac::CabacEncoder;
 use crate::encoder::loopfilter::{
-    encode_sao_ctb, filter_frame, CtbShape, FilterInput, LoopFilterCfg,
+    CtbShape, FilterInput, LoopFilterCfg, encode_sao_ctb, filter_frame,
 };
 use crate::encoder::nal::{annexb, nal_unit};
 use crate::encoder::pcm::{
@@ -61,13 +61,13 @@ use crate::encoder::residual::encode_residual_coding;
 use crate::encoder::sample::SampleFmt;
 use crate::intra_mode_field::{IntraModeField, Neighbour};
 use crate::intra_pred::{
-    intra_predict_with_substitution, Component as PredComponent, IntraPredParams,
-    MarkedReferenceSamples,
+    Component as PredComponent, IntraPredParams, MarkedReferenceSamples,
+    intra_predict_with_substitution,
 };
 use crate::motion::MotionField;
-use crate::residual::{residual_coding_scan_idx, ResidualCodingParams};
+use crate::residual::{ResidualCodingParams, residual_coding_scan_idx};
 use crate::slice_data::SaoCtbParams;
-use crate::transform::{forward_dct_1d, residual_block, BlockParams, Component, PredMode};
+use crate::transform::{BlockParams, Component, PredMode, forward_dct_1d, residual_block};
 
 /// The fixed CTB / coding-block log2 size (16x16).
 const CTB_LOG2: u32 = 4;
@@ -286,6 +286,11 @@ pub(crate) struct SpsCfg {
     /// quadtree intra coder quantizes and deblocks its chroma at it —
     /// 0 everywhere else).
     pub chroma_qp_offset: i32,
+    /// `general_level_idc` to signal (`None` = the smallest level
+    /// whose picture-size bounds admit the dimensions).
+    pub level_idc: Option<u8>,
+    /// `general_tier_flag` (High tier).
+    pub high_tier: bool,
 }
 
 impl SpsCfg {
@@ -309,6 +314,8 @@ impl SpsCfg {
             ids: ParameterSetIds::default(),
             fmt: crate::encoder::sample::SampleFmt::YUV420_8,
             chroma_qp_offset: 0,
+            level_idc: None,
+            high_tier: false,
         }
     }
 }
@@ -343,7 +350,13 @@ pub(crate) fn write_sps_cfg(
     w.put_bits(u32::from(cfg.ids.vps), 4); // sps_video_parameter_set_id
     w.put_bits(0, 3); // sps_max_sub_layers_minus1
     w.put_bit(1); // sps_temporal_id_nesting_flag
-    write_ptl_layout(&mut w, level_idc, cfg.still, cfg.fmt.layout());
+    write_ptl_layout(
+        &mut w,
+        level_idc,
+        cfg.high_tier,
+        cfg.still,
+        cfg.fmt.layout(),
+    );
     w.ue(u32::from(cfg.ids.sps)); // sps_seq_parameter_set_id
     w.ue(u32::from(cfg.fmt.chroma_format_idc)); // chroma_format_idc
     if cfg.fmt.chroma_format_idc == 3 {
@@ -422,7 +435,7 @@ pub(crate) fn write_sps_cfg(
                     None => w.put_bit(0), // vui_hrd_parameters_present_flag
                     Some(hrd) => {
                         w.put_bit(1); // vui_hrd_parameters_present_flag
-                                      // §E.2.2 hrd_parameters( 1, 0 ).
+                        // §E.2.2 hrd_parameters( 1, 0 ).
                         crate::encoder::hrd::write_hrd_parameters(&mut w, hrd);
                     }
                 }
@@ -718,11 +731,7 @@ pub(crate) fn rate_proxy(levels: &[i32]) -> u64 {
         .filter(|&&l| l != 0)
         .map(|&l| 3 + 2 * u64::from(32 - l.unsigned_abs().leading_zeros()))
         .sum();
-    if bits == 0 {
-        1
-    } else {
-        bits + 8
-    }
+    if bits == 0 { 1 } else { bits + 8 }
 }
 
 /// One coded luma partition candidate for a CTB.
@@ -888,7 +897,7 @@ pub(crate) fn encode_idr_intra_au_full(
     aq: u8,
     ctu_rc: Option<u64>,
 ) -> Result<IntraEncodedAu, IntraEncodeError> {
-    if width == 0 || height == 0 || width % CTB != 0 || height % CTB != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(CTB) || !height.is_multiple_of(CTB) {
         return Err(IntraEncodeError::BadDimensions { width, height });
     }
     if !(0..=51).contains(&qp) {
@@ -1108,11 +1117,7 @@ pub(crate) fn encode_idr_intra_au_full(
                 if cfg.cu_qp_delta && p.any_cbf() {
                     prev = p.qp;
                 }
-                if cfg.cu_qp_delta {
-                    prev
-                } else {
-                    qp
-                }
+                if cfg.cu_qp_delta { prev } else { qp }
             })
             .collect()
     };
@@ -1154,6 +1159,7 @@ pub(crate) fn encode_idr_intra_au_full(
                 ctb_log2: 4,
                 tree: None,
                 tile_ids: None,
+                deblock_sweep: true,
             },
             lf,
         );
@@ -1554,19 +1560,19 @@ pub(crate) fn assemble_idr_au(
     lf: &LoopFilterCfg,
     slice_rbsp: &[u8],
 ) -> Vec<u8> {
-    let level_idc = level_idc_for_dims(width, height);
-    // The reorder-free streams keep the historical VPS bounds (1, 0)
-    // so every golden pin stays byte-stable; a reordering
-    // (hierarchical-B) stream signals its honest DPB bounds, a still
-    // its one-picture DPB and profile.
+    let level_idc = cfg
+        .level_idc
+        .unwrap_or_else(|| level_idc_for_dims(width, height));
+    // The VPS signals the SPS's DPB bounds (§7.4.3.2.1: an SPS bound
+    // never exceeds its VPS's); a still its one-picture DPB and
+    // profile.
     let layout = cfg.fmt.layout();
     let vps = if cfg.still {
-        write_vps_layout(level_idc, 0, 0, true, cfg.ids.vps, layout)
-    } else if cfg.max_num_reorder_pics == 0 && cfg.max_dec_pic_buffering_minus1 <= 2 {
-        write_vps_layout(level_idc, 1, 0, false, cfg.ids.vps, layout)
+        write_vps_layout(level_idc, cfg.high_tier, 0, 0, true, cfg.ids.vps, layout)
     } else {
         write_vps_layout(
             level_idc,
+            cfg.high_tier,
             cfg.max_dec_pic_buffering_minus1,
             cfg.max_num_reorder_pics,
             false,
@@ -1590,7 +1596,11 @@ pub(crate) fn assemble_idr_au(
                 false,
                 false,
                 lf.deblocking,
-                cfg.tree.and_then(|t| t.tiles.grid()).as_ref(),
+                // The grid the slice coder follows (a grid the picture
+                // cannot hold falls back to one tile there).
+                cfg.tree
+                    .and_then(|t| t.fit_tiles(width, height).tiles.grid())
+                    .as_ref(),
                 cfg.cu_qp_delta,
                 cfg.tree.is_some_and(|t| t.sign_hiding),
                 cfg.tree.is_some_and(|t| t.weighted_pred),

@@ -224,7 +224,7 @@ impl std::error::Error for ScanOrderError {}
 /// for the traverse scan; an out-of-range `log2_block_size` yields
 /// [`ScanOrderError::Log2BlockSizeOutOfRange`].
 pub fn scan_order(log2_block_size: u8, scan_idx: ScanIdx) -> Result<Vec<ScanPos>, ScanOrderError> {
-    scan_order_table(log2_block_size, scan_idx).map(<[ScanPos]>::to_vec)
+    scan_table(log2_block_size, scan_idx).map(<[ScanPos]>::to_vec)
 }
 
 /// Whether §7.4.2 populates `ScanOrder[ log2BlockSize ][ scanIdx ]`.
@@ -260,8 +260,10 @@ static SCAN_ORDER: std::sync::LazyLock<[[Vec<ScanPos>; 6]; 4]> = std::sync::Lazy
     })
 });
 
-/// [`scan_order`] borrowed from the once-built §7.4.2 table.
-pub(crate) fn scan_order_table(
+/// [`scan_order`] borrowed from the once-built §7.4.2 table: the
+/// residual decoder and the encoder's quantizers look a scan up per
+/// transform block.
+pub(crate) fn scan_table(
     log2_block_size: u8,
     scan_idx: ScanIdx,
 ) -> Result<&'static [ScanPos], ScanOrderError> {
@@ -543,7 +545,7 @@ mod tests {
         for (i, p) in trav.iter().enumerate() {
             let row = i / blk;
             let col_in_row = i % blk;
-            let expected_x = if row % 2 == 0 {
+            let expected_x = if row.is_multiple_of(2) {
                 col_in_row
             } else {
                 blk - 1 - col_in_row

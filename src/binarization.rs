@@ -458,7 +458,7 @@
 //! [`intra_pred_mode_c_chroma_422`] (Table 8-3), and
 //! [`derive_intra_pred_mode_c`] (the full §8.4.3 output).
 
-use crate::cabac::{CabacEngine, CabacError, ContextModel};
+use crate::cabac::{CabacEngine, CabacError, ContextModel, RangedElement};
 
 // ---------------------------------------------------------------------
 // Truncated-rice helper — §9.3.3.10
@@ -548,7 +548,7 @@ where
         if prefix_ones >= EG_K_MAX_PREFIX_ONES {
             // 32 leading ones encode a value of at least 2^32 − 1
             // (k = 0) — past every §7.4 range by orders of magnitude.
-            return Err(CabacError::ValueOutOfRange("EGk prefix"));
+            return Err(CabacError::ValueOutOfRange(RangedElement::EgkPrefix));
         }
         if read_bin()? == 0 {
             break;
@@ -566,7 +566,7 @@ where
     }
     let base = ((1u64 << prefix_ones) - 1) << k.min(32);
     let value = base + suffix;
-    u32::try_from(value).map_err(|_| CabacError::ValueOutOfRange("EGk value"))
+    u32::try_from(value).map_err(|_| CabacError::ValueOutOfRange(RangedElement::EgkValue))
 }
 
 /// Longest EGk unary prefix the decoders accept (§9.3.3.3): 32 leading
@@ -593,11 +593,7 @@ fn decode_eg_k0(engine: &mut CabacEngine<'_>) -> Result<u32, CabacError> {
 /// indexed.
 #[must_use]
 pub fn cu_qp_delta_abs_ctx_inc(bin_idx: u32) -> u32 {
-    if bin_idx == 0 {
-        0
-    } else {
-        1
-    }
+    if bin_idx == 0 { 0 } else { 1 }
 }
 
 /// `cu_qp_delta_abs` TR prefix `cMax`. §9.3.3.10 (with §9.3.4.2.2
@@ -664,7 +660,7 @@ pub fn decode_cu_qp_delta(
         prefix
             .checked_add(decode_eg_k0(engine)?)
             .filter(|&abs| abs <= CU_QP_DELTA_ABS_MAX)
-            .ok_or(CabacError::ValueOutOfRange("cu_qp_delta_abs"))?
+            .ok_or(CabacError::ValueOutOfRange(RangedElement::CuQpDeltaAbs))?
     } else {
         prefix
     };
@@ -1886,11 +1882,7 @@ pub fn last_sig_coeff_position(prefix: u32, suffix: Option<u32>) -> u32 {
 /// signalled).
 #[must_use]
 pub fn last_sig_coeff_suffix_n_bits(prefix: u32) -> u32 {
-    if prefix > 3 {
-        (prefix >> 1) - 1
-    } else {
-        0
-    }
+    if prefix > 3 { (prefix >> 1) - 1 } else { 0 }
 }
 
 /// Decoded `last_sig_coeff_*` element (one of X or Y; same shape for
@@ -2326,11 +2318,7 @@ pub fn split_transform_flag_ctx_inc(log2_trafo_size: u32) -> u32 {
 /// to context 1.
 #[must_use]
 pub fn cbf_luma_ctx_inc(trafo_depth: u32) -> u32 {
-    if trafo_depth == 0 {
-        1
-    } else {
-        0
-    }
+    if trafo_depth == 0 { 1 } else { 0 }
 }
 
 /// Shared `ctxInc` derivation for `cbf_cb` and `cbf_cr` (Table 9-48
@@ -2503,11 +2491,7 @@ pub fn inter_pred_idc_ctx_inc(bin_idx: u32, n_pb_w: u32, n_pb_h: u32, ct_depth: 
         // Bin 0 routes through CtDepth unless the PU is 8×4 or 4×8
         // (luma area 16 samples ⇒ nPbW + nPbH == 12), in which case
         // it shares the bin-1 context bank.
-        if n_pb_w + n_pb_h != 12 {
-            ct_depth
-        } else {
-            4
-        }
+        if n_pb_w + n_pb_h != 12 { ct_depth } else { 4 }
     } else {
         // Bin 1 — and the `na` entries `binIdx >= 2` — use ctx 4.
         // Table 9-47 caps the prefix at `cMax = 2` (one or two bins),
@@ -3446,11 +3430,7 @@ impl Greater1State {
     #[must_use]
     pub fn current_ctx_inc(&self, is_chroma: bool) -> u32 {
         let base = self.ctx_set * 4 + self.greater1_ctx.min(3);
-        if is_chroma {
-            base + 16
-        } else {
-            base
-        }
+        if is_chroma { base + 16 } else { base }
     }
 
     /// Current `ctxSet` value, exported for §9.3.4.2.7
@@ -3487,11 +3467,7 @@ impl Default for Greater1State {
 /// simply reads it off without further state plumbing.
 #[must_use]
 pub fn coeff_abs_level_greater2_flag_ctx_inc(ctx_set: u32, is_chroma: bool) -> u32 {
-    if is_chroma {
-        ctx_set + 4
-    } else {
-        ctx_set
-    }
+    if is_chroma { ctx_set + 4 } else { ctx_set }
 }
 
 /// Table 9-43 binarization shape for `coeff_abs_level_greater1_flag`
@@ -3528,11 +3504,7 @@ pub const SIG_COEFF_FLAG_CTX_IDX_MAP_LOG2_TRAFO_SIZE_2: [u8; 16] =
 #[must_use]
 pub fn sig_coeff_flag_sig_ctx_transform_skip(is_chroma: bool) -> u32 {
     // Eq. 9-40: sigCtx = (cIdx == 0) ? 42 : 16.
-    if is_chroma {
-        16
-    } else {
-        42
-    }
+    if is_chroma { 16 } else { 42 }
 }
 
 /// §9.3.4.2.5 second-branch sigCtx (equation 9-41) — used for the
@@ -3708,11 +3680,7 @@ pub fn sig_coeff_flag_sig_ctx_dc(is_chroma: bool, log2_trafo_size: u32, scan_idx
 /// ```
 #[must_use]
 pub fn sig_coeff_flag_ctx_inc_from_sig_ctx(sig_ctx: u32, is_chroma: bool) -> u32 {
-    if is_chroma {
-        27 + sig_ctx
-    } else {
-        sig_ctx
-    }
+    if is_chroma { 27 + sig_ctx } else { sig_ctx }
 }
 
 /// Table 9-43 binarization shape for `sig_coeff_flag`: FL with
@@ -3973,7 +3941,7 @@ where
     }
     let base = ((1u64 << prefix_extension_length.min(32)) - 1) << rice_param.min(31);
     u32::try_from(base + escape)
-        .map_err(|_| CabacError::ValueOutOfRange("coeff_abs_level_remaining"))
+        .map_err(|_| CabacError::ValueOutOfRange(RangedElement::CoeffAbsLevelRemaining))
 }
 
 /// §9.3.3.11 eq. 9-26 — `cMax = 4 << cRiceParam`.
@@ -4048,7 +4016,9 @@ where
     let suffix = read_eg_k_with(c_rice_param + 1, read_bin)?;
     coeff_abs_level_remaining_c_max_eq_9_26(c_rice_param)
         .checked_add(suffix)
-        .ok_or(CabacError::ValueOutOfRange("coeff_abs_level_remaining"))
+        .ok_or(CabacError::ValueOutOfRange(
+            RangedElement::CoeffAbsLevelRemaining,
+        ))
 }
 
 /// §9.3.3.11, `extended_precision_processing_flag == 1` variant of
@@ -4080,7 +4050,9 @@ where
     let suffix = decode_limited_egk_suffix_with(c_rice_param + 1, log2_transform_range, read_bin)?;
     coeff_abs_level_remaining_c_max_eq_9_26(c_rice_param)
         .checked_add(suffix)
-        .ok_or(CabacError::ValueOutOfRange("coeff_abs_level_remaining"))
+        .ok_or(CabacError::ValueOutOfRange(
+            RangedElement::CoeffAbsLevelRemaining,
+        ))
 }
 
 /// §9.3.3.11 — full bypass-coded decode of `coeff_abs_level_remaining[
@@ -4252,7 +4224,7 @@ pub const ABS_MVD_MINUS2_MAX: u32 = (1 << 15) - 2;
 fn decode_abs_mvd_minus2(engine: &mut CabacEngine<'_>) -> Result<u32, CabacError> {
     let minus2 = decode_eg_k(engine, ABS_MVD_MINUS2_EG_K)?;
     if minus2 > ABS_MVD_MINUS2_MAX {
-        return Err(CabacError::ValueOutOfRange("abs_mvd_minus2"));
+        return Err(CabacError::ValueOutOfRange(RangedElement::AbsMvdMinus2));
     }
     Ok(minus2)
 }
@@ -4364,7 +4336,7 @@ where
     let minus2 = if greater1_flag == 1 {
         let minus2 = read_eg_k_with(ABS_MVD_MINUS2_EG_K, &mut read_bypass_bin)?;
         if minus2 > ABS_MVD_MINUS2_MAX {
-            return Err(CabacError::ValueOutOfRange("abs_mvd_minus2"));
+            return Err(CabacError::ValueOutOfRange(RangedElement::AbsMvdMinus2));
         }
         Some(minus2)
     } else {
@@ -6144,8 +6116,8 @@ mod tests {
     #[test]
     fn coeff_abs_level_remaining_suffix_val_eq_9_28_subtracts_c_max() {
         let c_max = coeff_abs_level_remaining_c_max_eq_9_26(1); // 8
-                                                                // Below cMax: clamp at 0 (suffix is absent; caller checks the
-                                                                // prefix-escape flag before consuming it).
+        // Below cMax: clamp at 0 (suffix is absent; caller checks the
+        // prefix-escape flag before consuming it).
         assert_eq!(coeff_abs_level_remaining_suffix_val_eq_9_28(0, c_max), 0);
         assert_eq!(coeff_abs_level_remaining_suffix_val_eq_9_28(7, c_max), 0);
         // At cMax: suffix = 0 (escape boundary).
@@ -6301,7 +6273,7 @@ mod tests {
         bins.extend([1u8; 32]); // would-be suffix payload
         assert_eq!(
             decode_coeff_abs_level_remaining_with(0, bin_queue(&bins)),
-            Err(CabacError::ValueOutOfRange("EGk prefix"))
+            Err(CabacError::ValueOutOfRange(RangedElement::EgkPrefix))
         );
     }
 
@@ -6317,7 +6289,7 @@ mod tests {
         bins.extend([1u8, 0]); // … spelling 2
         assert_eq!(
             decode_coeff_abs_level_remaining_with(0, bin_queue(&bins)),
-            Err(CabacError::ValueOutOfRange("EGk value"))
+            Err(CabacError::ValueOutOfRange(RangedElement::EgkValue))
         );
         // A suffix of 0 fits the EGk value (2^32 − 2); the eq. 9-28
         // `cMax + suffixVal` sum is what overflows then.
@@ -6327,7 +6299,9 @@ mod tests {
         bins.extend([0u8; 32]);
         assert_eq!(
             decode_coeff_abs_level_remaining_with(0, bin_queue(&bins)),
-            Err(CabacError::ValueOutOfRange("coeff_abs_level_remaining"))
+            Err(CabacError::ValueOutOfRange(
+                RangedElement::CoeffAbsLevelRemaining
+            ))
         );
     }
 
@@ -6344,7 +6318,7 @@ mod tests {
         let bins = [1u8; 32];
         assert_eq!(
             read_eg_k_with(0, bin_queue(&bins)),
-            Err(CabacError::ValueOutOfRange("EGk prefix"))
+            Err(CabacError::ValueOutOfRange(RangedElement::EgkPrefix))
         );
     }
 
@@ -6361,7 +6335,7 @@ mod tests {
         let ctx = [1u8, 1];
         assert_eq!(
             decode_mvd_component_with(bin_queue(&ctx), bin_queue(&bypass)),
-            Err(CabacError::ValueOutOfRange("abs_mvd_minus2"))
+            Err(CabacError::ValueOutOfRange(RangedElement::AbsMvdMinus2))
         );
         // The largest legal magnitude decodes: suffix 0 ⇒ 32766 =
         // ABS_MVD_MINUS2_MAX, lMvd = −(32766 + 2) = −2^15.

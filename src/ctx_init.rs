@@ -65,7 +65,7 @@
 //! `part_mode` only ctxIdx 0 there: the I-slice §9.3.4.2 binarization
 //! uses a single context-coded bin).
 
-use crate::cabac::{init_type, ContextModel};
+use crate::cabac::{ContextModel, init_type};
 use crate::residual::ResidualContexts;
 use crate::slice::SliceType;
 
@@ -672,9 +672,11 @@ mod tests {
         assert_eq!(TABLE_9_42_PALETTE_TRANSPOSE_FLAG.len(), 3);
         // The all-154 tables really are uniform.
         assert!(TABLE_9_24_CU_QP_DELTA_ABS.iter().all(|&v| v == 154));
-        assert!(TABLE_9_36_LOG2_RES_SCALE_ABS_PLUS1
-            .iter()
-            .all(|&v| v == 154));
+        assert!(
+            TABLE_9_36_LOG2_RES_SCALE_ABS_PLUS1
+                .iter()
+                .all(|&v| v == 154)
+        );
         assert!(TABLE_9_37_RES_SCALE_SIGN_FLAG.iter().all(|&v| v == 154));
         assert!(TABLE_9_40_PALETTE_RUN_PREFIX.iter().all(|&v| v == 154));
         // The all-139 tables (transform-skip / RDPCM group).
@@ -797,8 +799,8 @@ mod tests {
         // non-adapting placeholder.
         let i_slice = SliceContexts::init(0, 26);
         assert_eq!(i_slice.part_mode[0], cm(0, 1));
-        for slot in 1..4 {
-            assert_eq!(i_slice.part_mode[slot], ContextModel::terminate_state());
+        for ctx in &i_slice.part_mode[1..4] {
+            assert_eq!(*ctx, ContextModel::terminate_state());
         }
         assert_eq!(SliceContexts::init(0, 0).part_mode[0], cm(15, 0));
         assert_eq!(SliceContexts::init(0, 51).part_mode[0], cm(15, 1));
@@ -900,12 +902,12 @@ mod tests {
                     }
                 }
                 if init_type == 0 {
-                    for slot in 1..4 {
-                        assert_eq!(ctx.part_mode[slot], ContextModel::terminate_state());
+                    for model in &ctx.part_mode[1..4] {
+                        assert_eq!(*model, ContextModel::terminate_state());
                     }
                 } else {
-                    for slot in 1..4 {
-                        assert!(ctx.part_mode[slot].p_state_idx <= 62);
+                    for model in &ctx.part_mode[1..4] {
+                        assert!(model.p_state_idx <= 62);
                     }
                 }
                 assert_eq!(total, SliceContexts::CONTEXT_COUNT);

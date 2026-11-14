@@ -525,9 +525,10 @@ fn yuvj420p_input_is_the_full_range_twin_of_yuv420p() {
             "{mode:?}: an explicit range wins"
         );
     }
-    // The 4:2:2 / 4:4:4 twins: accepted on the pcm mode (lossless)
-    // and the intra mode (the quadtree coder), refused by the inter
-    // coders.
+    // The 4:2:2 / 4:4:4 twins: accepted on the pcm mode (lossless),
+    // the intra mode and — since round 479 — the inter coders (every
+    // lossy layout rides the quadtree coder;
+    // `tests/deep_inter_interop.rs` pins the pictures).
     for pf in [
         PixelFormat::YuvJ422P,
         PixelFormat::YuvJ444P,
@@ -541,7 +542,7 @@ fn yuvj420p_input_is_the_full_range_twin_of_yuv420p() {
         params.options.insert("mode", "intra");
         assert!(oxideav_h265::make_encoder(&params).is_ok(), "{pf:?} intra");
         params.options.insert("mode", "inter");
-        assert!(oxideav_h265::make_encoder(&params).is_err(), "{pf:?} inter");
+        assert!(oxideav_h265::make_encoder(&params).is_ok(), "{pf:?} inter");
     }
 }
 
@@ -975,11 +976,12 @@ fn cqpoffset_signals_and_applies_the_pps_chroma_qp_offsets() {
     };
     let sse = |a: &VideoPlane, b: &VideoPlane| -> u64 {
         a.data
-            .chunks_exact(2)
-            .zip(b.data.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b.data.as_chunks::<2>().0)
             .map(|(x, y)| {
-                let d = i64::from(u16::from_le_bytes([x[0], x[1]]))
-                    - i64::from(u16::from_le_bytes([y[0], y[1]]));
+                let d = i64::from(u16::from_le_bytes(*x)) - i64::from(u16::from_le_bytes(*y));
                 (d * d) as u64
             })
             .sum()
@@ -1209,9 +1211,9 @@ fn video_signal_options_write_the_vui_block_on_every_mode() {
 /// enforced.
 #[test]
 fn parameter_set_id_options_reach_every_parameter_set_and_slice() {
+    use oxideav_h265::HevcVps;
     use oxideav_h265::pps::PicParameterSet;
     use oxideav_h265::slice::SliceSegmentHeader;
-    use oxideav_h265::HevcVps;
 
     let modes: [&[(&str, &str)]; 5] = [
         &[("mode", "pcm")],

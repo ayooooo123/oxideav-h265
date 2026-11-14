@@ -93,7 +93,10 @@ fn complete_ffmpeg_oracles_and_seeded_mutation_recovery() {
                 "{name}: complete recovery, trial {trial}"
             );
         }
-        eprintln!("{name}: {count} frames, {} bytes, FFmpeg MD5 {}, serial/bands + 128 mutations/recoveries exact",
-            expected.len(), md5::hex(&expected));
+        eprintln!(
+            "{name}: {count} frames, {} bytes, FFmpeg MD5 {}, serial/bands + 128 mutations/recoveries exact",
+            expected.len(),
+            md5::hex(&expected)
+        );
     }
 }
