@@ -160,6 +160,27 @@ fn transform_block_boundary(
     }
 }
 
+/// §8.7.2.3 — the offset of the coding block's internal
+/// prediction-partition column (EDGE_VER) / row (EDGE_HOR), if the
+/// partitioning has one in that direction.
+fn prediction_edge_offset(
+    part_mode: PartMode,
+    log2_cb_size: u32,
+    edge_type: EdgeType,
+) -> Option<usize> {
+    let half = 1usize << (log2_cb_size - 1);
+    let quarter = 1usize << (log2_cb_size.saturating_sub(2));
+    match (edge_type, part_mode) {
+        (EdgeType::Vertical, PartMode::PartNx2N | PartMode::PartNxN) => Some(half),
+        (EdgeType::Vertical, PartMode::PartNLx2N) => Some(quarter),
+        (EdgeType::Vertical, PartMode::PartNRx2N) => Some(3 * quarter),
+        (EdgeType::Horizontal, PartMode::Part2NxN | PartMode::PartNxN) => Some(half),
+        (EdgeType::Horizontal, PartMode::Part2NxnU) => Some(quarter),
+        (EdgeType::Horizontal, PartMode::Part2NxnD) => Some(3 * quarter),
+        _ => None,
+    }
+}
+
 /// §8.7.2.3 prediction-block-boundary derivation: mark the internal
 /// prediction-partition edge of a coding block into `edge_flags` (a
 /// prediction edge is *not* a transform-block edge, so `tb_edge` is left
@@ -172,18 +193,7 @@ fn prediction_block_boundary(
     g: usize,
     edge_flags: &mut [bool],
 ) {
-    // The internal partition column (EDGE_VER) / row (EDGE_HOR), if any.
-    let half = 1usize << (log2_cb_size - 1);
-    let quarter = 1usize << (log2_cb_size.saturating_sub(2));
-    let pos = match (edge_type, part_mode) {
-        (EdgeType::Vertical, PartMode::PartNx2N | PartMode::PartNxN) => Some(half),
-        (EdgeType::Vertical, PartMode::PartNLx2N) => Some(quarter),
-        (EdgeType::Vertical, PartMode::PartNRx2N) => Some(3 * quarter),
-        (EdgeType::Horizontal, PartMode::Part2NxN | PartMode::PartNxN) => Some(half),
-        (EdgeType::Horizontal, PartMode::Part2NxnU) => Some(quarter),
-        (EdgeType::Horizontal, PartMode::Part2NxnD) => Some(3 * quarter),
-        _ => None,
-    };
+    let pos = prediction_edge_offset(part_mode, log2_cb_size, edge_type);
     if let Some(p) = pos {
         let n = n_cbs / g;
         for k in 0..n {
@@ -843,7 +853,17 @@ impl core::fmt::Debug for SamplePlane<'_> {
 }
 
 impl SamplePlane<'_> {
+    /// Index steps of an edge segment: `(along, across)` — from one
+    /// line of the segment to the next, and from a sample to the next
+    /// one away from the edge on the q side.
     #[inline]
+    fn edge_steps(&self, edge: EdgeType) -> (usize, usize) {
+        match edge {
+            EdgeType::Vertical => (self.stride, 1),
+            EdgeType::Horizontal => (1, self.stride),
+        }
+    }
+    #[cfg(test)]
     fn get(&self, x: usize, y: usize) -> i32 {
         i32::from(self.samples[(y - self.y_origin) * self.stride + x])
     }
@@ -962,32 +982,22 @@ pub fn filter_luma_block_edge_gated(
         qp.bit_depth,
     );
     let bit_depth = qp.bit_depth;
-    // The eight samples across the edge on each of its four lines:
-    // `s[k][3 - i]` is `p_i,k` and `s[k][4 + i]` is `q_i,k`.
-    let mut s = [[0i32; 8]; 4];
-    let at = |x: usize, y: usize| (y - plane.y_origin) * plane.stride + x;
-    let gather = |samples: &[u16], s: &mut [[i32; 8]; 4], k: usize| match edge {
-        EdgeType::Vertical => {
-            let o = at(ex - 4, ey + k);
-            for (d, &v) in s[k].iter_mut().zip(&samples[o..o + 8]) {
-                *d = i32::from(v);
-            }
-        }
-        EdgeType::Horizontal => {
-            for (j, d) in s[k].iter_mut().enumerate() {
-                *d = i32::from(samples[at(ex + k, ey + j - 4)]);
-            }
-        }
+    // The segment as sample indices: `q0,k` sits at `o + k * along`,
+    // `qi,k` `i * across` further, `pi,k` `( i + 1 ) * across` before.
+    let (along, across) = plane.edge_steps(edge);
+    let o = (ey - plane.y_origin) * plane.stride + ex;
+    let line = |samples: &[u16], k: usize| -> ([i32; 4], [i32; 4]) {
+        let b = o + k * along;
+        (
+            core::array::from_fn(|i| i32::from(samples[b - (i + 1) * across])),
+            core::array::from_fn(|i| i32::from(samples[b + i * across])),
+        )
     };
-    // `p0..p3` / `q0..q3` of line `k`.
-    let p_side = |s: &[[i32; 8]; 4], k: usize| [s[k][3], s[k][2], s[k][1], s[k][0]];
-    let q_side = |s: &[[i32; 8]; 4], k: usize| [s[k][4], s[k][5], s[k][6], s[k][7]];
-    // The decision grid: lines k = 0 and k = 3, samples i = 0..3 each side.
-    gather(plane.samples, &mut s, 0);
-    gather(plane.samples, &mut s, 3);
-    let (p0l, p3l, q0l, q3l) = (p_side(&s, 0), p_side(&s, 3), q_side(&s, 0), q_side(&s, 3));
-    let pg: [[i32; 2]; 4] = core::array::from_fn(|i| [p0l[i], p3l[i]]);
-    let qg: [[i32; 2]; 4] = core::array::from_fn(|i| [q0l[i], q3l[i]]);
+    // The decision grid: rows k=0 and k=3, samples i=0..3 each side.
+    let (p_first, q_first) = line(plane.samples, 0);
+    let (p_last, q_last) = line(plane.samples, 3);
+    let pg: [[i32; 2]; 4] = core::array::from_fn(|i| [p_first[i], p_last[i]]);
+    let qg: [[i32; 2]; 4] = core::array::from_fn(|i| [q_first[i], q_last[i]]);
     let dec = luma_edge_decision(pg, qg, beta, tc);
     if dec.de == 0 {
         return dec;
@@ -997,7 +1007,7 @@ pub fn filter_luma_block_edge_gated(
     if no_filter.is_none()
         && crate::simd::luma_edge(
             plane.samples,
-            at(ex, ey),
+            o,
             plane.stride,
             matches!(edge, EdgeType::Vertical),
             (dec.de, dec.dep, dec.deq),
@@ -1007,42 +1017,34 @@ pub fn filter_luma_block_edge_gated(
     {
         return dec;
     }
-    gather(plane.samples, &mut s, 1);
-    gather(plane.samples, &mut s, 2);
     // Apply the filter to each of the 4 lines (eq. 8-372/8-373 layout).
     for k in 0..4 {
-        let (p, q) = (p_side(&s, k), q_side(&s, k));
+        let (p, q) = line(plane.samples, k);
         let out = filter_luma_sample(p, q, dec.de, dec.dep, dec.deq, tc, bit_depth);
-        for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
-            let (px, py) = plane.edge_xy(ex, ey, edge, true, i, k);
-            if no_filter.is_some_and(|m| m.at_luma(px, py)) {
-                continue; // §8.7.2.5.4 nDp = 0 (PCM / bypass / palette)
-            }
-            s[k][3 - i] = v;
-        }
-        for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
-            let (qx, qy) = plane.edge_xy(ex, ey, edge, false, j, k);
-            if no_filter.is_some_and(|m| m.at_luma(qx, qy)) {
-                continue; // §8.7.2.5.4 nDq = 0
-            }
-            s[k][4 + j] = v;
-        }
-    }
-    // Store the lines back (unfiltered samples keep their values).
-    match edge {
-        EdgeType::Vertical => {
-            for (k, line) in s.iter().enumerate() {
-                let o = at(ex - 4, ey + k);
-                for (d, &v) in plane.samples[o..o + 8].iter_mut().zip(line) {
-                    *d = v as u16;
+        let b = o + k * along;
+        match no_filter {
+            None => {
+                for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
+                    plane.samples[b - (i + 1) * across] = v as u16;
+                }
+                for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
+                    plane.samples[b + j * across] = v as u16;
                 }
             }
-        }
-        EdgeType::Horizontal => {
-            for j in 0..8 {
-                let o = at(ex, ey + j - 4);
-                for (d, line) in plane.samples[o..o + 4].iter_mut().zip(&s) {
-                    *d = line[j] as u16;
+            Some(m) => {
+                for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
+                    let (px, py) = plane.edge_xy(ex, ey, edge, true, i, k);
+                    if m.at_luma(px, py) {
+                        continue; // §8.7.2.5.4 nDp = 0 (PCM / bypass / palette)
+                    }
+                    plane.set(px, py, v);
+                }
+                for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
+                    let (qx, qy) = plane.edge_xy(ex, ey, edge, false, j, k);
+                    if m.at_luma(qx, qy) {
+                        continue; // §8.7.2.5.4 nDq = 0
+                    }
+                    plane.set(qx, qy, v);
                 }
             }
         }
@@ -1095,23 +1097,29 @@ pub fn filter_chroma_block_edge_gated(
         qp.tc_offset_div2,
         bit_depth,
     );
+    let (along, across) = plane.edge_steps(edge);
+    let o = (ey - plane.y_origin) * plane.stride + ex;
     for k in 0..4 {
-        let mut p = [0i32; 2];
-        let mut q = [0i32; 2];
-        for i in 0..2 {
-            let (px, py) = plane.edge_xy(ex, ey, edge, true, i, k);
-            let (qx, qy) = plane.edge_xy(ex, ey, edge, false, i, k);
-            p[i] = plane.get(px, py);
-            q[i] = plane.get(qx, qy);
-        }
+        let b = o + k * along;
+        let sm = &*plane.samples;
+        let p = [i32::from(sm[b - across]), i32::from(sm[b - 2 * across])];
+        let q = [i32::from(sm[b]), i32::from(sm[b + across])];
         let (p0p, q0p) = filter_chroma_sample(p, q, tc, bit_depth);
-        let (px, py) = plane.edge_xy(ex, ey, edge, true, 0, k);
-        let (qx, qy) = plane.edge_xy(ex, ey, edge, false, 0, k);
-        if !no_filter.is_some_and(|m| m.at_luma(px * sub_w, py * sub_h)) {
-            plane.set(px, py, p0p);
-        }
-        if !no_filter.is_some_and(|m| m.at_luma(qx * sub_w, qy * sub_h)) {
-            plane.set(qx, qy, q0p);
+        match no_filter {
+            None => {
+                plane.samples[b - across] = p0p as u16;
+                plane.samples[b] = q0p as u16;
+            }
+            Some(m) => {
+                let (px, py) = plane.edge_xy(ex, ey, edge, true, 0, k);
+                let (qx, qy) = plane.edge_xy(ex, ey, edge, false, 0, k);
+                if !m.at_luma(px * sub_w, py * sub_h) {
+                    plane.set(px, py, p0p);
+                }
+                if !m.at_luma(qx * sub_w, qy * sub_h) {
+                    plane.set(qx, qy, q0p);
+                }
+            }
         }
     }
     tc
@@ -1689,62 +1697,81 @@ impl DeblockEdgeMap {
         if self.params.is_none() {
             self.params = Some(desc.cu.params);
         }
+        let n_cbs = 1usize << log2_cb_size;
         for edge_type in [EdgeType::Vertical, EdgeType::Horizontal] {
             let filter_edge_flag = match edge_type {
                 EdgeType::Vertical => desc.filter_left,
                 EdgeType::Horizontal => desc.filter_top,
             };
-            let grid = SampledEdges::derive(
+            // The §8.7.2.4 sampling grid of the coding block: line `e`
+            // is the edge 8 * e samples in (a column for EDGE_VER, a
+            // row for EDGE_HOR), bit `s` of its mask the four-sample
+            // segment 4 * s along it (at most 8 lines of 16 segments).
+            // `tb` holds the §8.7.2.2 transform-block edges, `edges`
+            // those plus the §8.7.2.3 prediction-block edge.
+            let mut tb = [0u16; 8];
+            mark_tb_edge_segments(
                 &desc.transform_split,
-                desc.part_mode,
+                (0, 0),
                 log2_cb_size,
                 edge_type,
                 filter_edge_flag,
+                &mut tb,
             );
-            for (idx, &flags) in grid.flags[..grid.len()].iter().enumerate() {
-                if flags & SampledEdges::EDGE == 0 {
-                    continue;
-                }
-                let (x_d, y_d) = grid.position(idx);
-                // p0 / q0 sample positions (§8.7.2.4).
-                let (px, py) = match edge_type {
-                    EdgeType::Vertical => (x_cb + x_d - 1, y_cb + y_d),
-                    EdgeType::Horizontal => (x_cb + x_d, y_cb + y_d - 1),
-                };
-                let p = field.cell_at(px, py);
-                let q = field.cell_at(x_cb + x_d, y_cb + y_d);
-                // §8.7.2.4 cascade: intra ⇒ 2; else a coded-coeff
-                // transform-block edge OR the motion criteria ⇒ 1; else 0.
-                let coeff_edge =
-                    flags & SampledEdges::TB != 0 && (p.has_nonzero_coeff || q.has_nonzero_coeff);
-                let v = if p.is_intra || q.is_intra {
-                    2
-                } else if coeff_edge || motion_bs_is_one(&p, &q) {
-                    1
-                } else {
-                    0
-                };
-                if v == 0 {
-                    continue;
-                }
-                let (x, y) = (x_cb + x_d, y_cb + y_d);
-                if y < self.y_origin
-                    || y >= self.y_origin + self.rows
-                    || x < self.x_origin
-                    || x >= self.x_origin + self.cols
-                {
-                    continue;
-                }
-                let (x, y) = (x - self.x_origin, y - self.y_origin);
-                match edge_type {
-                    EdgeType::Vertical => {
-                        if let Some(c) = self.bs_v.get_mut((y >> 2) * self.w8 + (x >> 3)) {
-                            *c = v;
-                        }
+            let mut edges = tb;
+            if let Some(p) = prediction_edge_offset(desc.part_mode, log2_cb_size, edge_type)
+                && p % 8 == 0
+            {
+                // All `nCbS / 4` segments of the line.
+                edges[p / 8] |= (((1u32 << (n_cbs / 4)) - 1) & 0xffff) as u16;
+            }
+            for (e, (&line, &tb_line)) in edges.iter().zip(&tb).enumerate().take(n_cbs / 8) {
+                let mut rest = line;
+                while rest != 0 {
+                    let s = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    let (x_di, y_dj) = match edge_type {
+                        EdgeType::Vertical => (e << 3, s << 2),
+                        EdgeType::Horizontal => (s << 2, e << 3),
+                    };
+                    // p0 / q0 sample positions (§8.7.2.4).
+                    let (qx, qy) = (x_cb + x_di, y_cb + y_dj);
+                    let (px, py) = match edge_type {
+                        EdgeType::Vertical => (qx - 1, qy),
+                        EdgeType::Horizontal => (qx, qy - 1),
+                    };
+                    let p = field.cell_at(px, py);
+                    let q = field.cell_at(qx, qy);
+                    // §8.7.2.4 cascade: intra ⇒ 2; else a coded-coeff
+                    // transform-block edge OR the motion criteria ⇒ 1.
+                    let coeff_edge =
+                        (tb_line >> s) & 1 == 1 && (p.has_nonzero_coeff || q.has_nonzero_coeff);
+                    let v = if p.is_intra || q.is_intra {
+                        2
+                    } else if coeff_edge || motion_bs_is_one(&p, &q) {
+                        1
+                    } else {
+                        continue;
+                    };
+                    let (x, y) = (qx, qy);
+                    if y < self.y_origin
+                        || y >= self.y_origin + self.rows
+                        || x < self.x_origin
+                        || x >= self.x_origin + self.cols
+                    {
+                        continue;
                     }
-                    EdgeType::Horizontal => {
-                        if let Some(c) = self.bs_h.get_mut((y >> 3) * self.w4 + (x >> 2)) {
-                            *c = v;
+                    let (x, y) = (x - self.x_origin, y - self.y_origin);
+                    match edge_type {
+                        EdgeType::Vertical => {
+                            if let Some(c) = self.bs_v.get_mut((y >> 2) * self.w8 + (x >> 3)) {
+                                *c = v;
+                            }
+                        }
+                        EdgeType::Horizontal => {
+                            if let Some(c) = self.bs_h.get_mut((y >> 3) * self.w4 + (x >> 2)) {
+                                *c = v;
+                            }
                         }
                     }
                 }
@@ -1753,144 +1780,51 @@ impl DeblockEdgeMap {
     }
 }
 
-/// The §8.7.2.2 / §8.7.2.3 edge flags of one coding block in one
-/// direction, at the §8.7.2.4 sampled positions only: columns `0, 8, …`
-/// × rows `0, 4, …` for vertical edges, columns `0, 4, …` × rows `0, 8,
-/// …` for horizontal ones (at most 8 × 16 for a 64 × 64 block).
-struct SampledEdges {
-    /// Per position, [`Self::EDGE`] (`edgeFlags`) and [`Self::TB`] (a
-    /// transform-block edge), row-major.
-    flags: [u8; 128],
-    /// Sampled columns per row.
-    cols: usize,
-    rows: usize,
-    step: (usize, usize),
-}
-
-impl SampledEdges {
-    const EDGE: u8 = 1;
-    const TB: u8 = 2;
-
-    fn derive(
-        split: &TransformSplit,
-        part_mode: PartMode,
-        log2_cb_size: u32,
-        edge_type: EdgeType,
-        filter_edge_flag: bool,
-    ) -> Self {
-        let n = 1usize << log2_cb_size;
-        let step = match edge_type {
-            EdgeType::Vertical => (8, 4),
-            EdgeType::Horizontal => (4, 8),
-        };
-        let mut grid = Self {
-            flags: [0; 128],
-            cols: n.div_ceil(step.0),
-            rows: n.div_ceil(step.1),
-            step,
-        };
-        assert!(grid.len() <= grid.flags.len(), "coding block above 64 × 64");
-        // §8.7.2.2: each transform block's leading edge, gated at the
-        // coding-block boundary by filterEdgeFlag.
-        grid.mark_transform_edges(split, (0, 0), log2_cb_size, edge_type, filter_edge_flag);
-        // §8.7.2.3: the internal prediction-partition edge (never on the
-        // coding-block boundary) is an edge but not a transform edge.
-        let half = n / 2;
-        let quarter = 1usize << log2_cb_size.saturating_sub(2);
-        let pos = match (edge_type, part_mode) {
-            (EdgeType::Vertical, PartMode::PartNx2N | PartMode::PartNxN) => Some(half),
-            (EdgeType::Vertical, PartMode::PartNLx2N) => Some(quarter),
-            (EdgeType::Vertical, PartMode::PartNRx2N) => Some(3 * quarter),
-            (EdgeType::Horizontal, PartMode::Part2NxN | PartMode::PartNxN) => Some(half),
-            (EdgeType::Horizontal, PartMode::Part2NxnU) => Some(quarter),
-            (EdgeType::Horizontal, PartMode::Part2NxnD) => Some(3 * quarter),
-            _ => None,
-        };
-        if let Some(p) = pos {
-            grid.mark_line(edge_type, p, 0, n, Self::EDGE, true);
+/// §8.7.2.2 on the §8.7.2.4 sampling grid: set, in `lines`, the
+/// segments of every transform-block edge of the coding block that
+/// lies on an 8-sample line (see [`DeblockEdgeMap::add_cu`]). The
+/// coding-block boundary itself (offset 0) is an edge only when
+/// `filter_edge_flag` is set.
+fn mark_tb_edge_segments(
+    node: &TransformSplit,
+    (xb0, yb0): (usize, usize),
+    log2_trafo_size: u32,
+    edge_type: EdgeType,
+    filter_edge_flag: bool,
+    lines: &mut [u16; 8],
+) {
+    if let TransformSplit::Split(children) = node {
+        let half = 1usize << (log2_trafo_size - 1);
+        let origins = [
+            (xb0, yb0),
+            (xb0 + half, yb0),
+            (xb0, yb0 + half),
+            (xb0 + half, yb0 + half),
+        ];
+        for (child, origin) in children.iter().zip(origins) {
+            mark_tb_edge_segments(
+                child,
+                origin,
+                log2_trafo_size - 1,
+                edge_type,
+                filter_edge_flag,
+                lines,
+            );
         }
-        grid
+        return;
     }
-
-    fn len(&self) -> usize {
-        self.cols * self.rows
+    // A leaf's leading edge: the column xB0 (EDGE_VER) / row yB0
+    // (EDGE_HOR), over the block's extent the other way.
+    let (across, along) = match edge_type {
+        EdgeType::Vertical => (xb0, yb0),
+        EdgeType::Horizontal => (yb0, xb0),
+    };
+    if across % 8 != 0 || (across == 0 && !filter_edge_flag) {
+        return;
     }
-
-    /// The coding-block-relative luma position of sampled index `idx`.
-    fn position(&self, idx: usize) -> (usize, usize) {
-        (
-            (idx % self.cols) * self.step.0,
-            (idx / self.cols) * self.step.1,
-        )
-    }
-
-    /// Set (`or == true`) or assign (`or == false`) `bits` on the sampled
-    /// positions of the edge line at offset `at` across the block (a
-    /// column for vertical edges, a row for horizontal ones), over the
-    /// `len` samples from `from` along it.
-    fn mark_line(
-        &mut self,
-        edge_type: EdgeType,
-        at: usize,
-        from: usize,
-        len: usize,
-        bits: u8,
-        or: bool,
-    ) {
-        let (across, along) = match edge_type {
-            EdgeType::Vertical => (self.step.0, self.step.1),
-            EdgeType::Horizontal => (self.step.1, self.step.0),
-        };
-        if !at.is_multiple_of(across) {
-            return;
-        }
-        for k in (from.div_ceil(along) * along..from + len).step_by(along) {
-            let (x, y) = match edge_type {
-                EdgeType::Vertical => (at, k),
-                EdgeType::Horizontal => (k, at),
-            };
-            let f = &mut self.flags[(y / self.step.1) * self.cols + x / self.step.0];
-            *f = if or { *f | bits } else { bits };
-        }
-    }
-
-    /// The §8.7.2.2 transform-block-boundary recursion of
-    /// [`transform_block_boundary`] on the sampled positions.
-    fn mark_transform_edges(
-        &mut self,
-        node: &TransformSplit,
-        (xb0, yb0): (usize, usize),
-        log2_size: u32,
-        edge_type: EdgeType,
-        filter_edge_flag: bool,
-    ) {
-        if let TransformSplit::Split(children) = node {
-            let half = 1usize << (log2_size - 1);
-            let origins = [
-                (xb0, yb0),
-                (xb0 + half, yb0),
-                (xb0, yb0 + half),
-                (xb0 + half, yb0 + half),
-            ];
-            for (child, origin) in children.iter().zip(origins) {
-                self.mark_transform_edges(
-                    child,
-                    origin,
-                    log2_size - 1,
-                    edge_type,
-                    filter_edge_flag,
-                );
-            }
-            return;
-        }
-        let size = 1usize << log2_size;
-        let (at, from) = match edge_type {
-            EdgeType::Vertical => (xb0, yb0),
-            EdgeType::Horizontal => (yb0, xb0),
-        };
-        let val = if at == 0 { filter_edge_flag } else { true };
-        let bits = if val { Self::EDGE | Self::TB } else { 0 };
-        self.mark_line(edge_type, at, from, size, bits, false);
+    let segments = (1usize << log2_trafo_size) / 4;
+    if let Some(line) = lines.get_mut(across / 8) {
+        *line |= ((((1u32 << segments) - 1) << (along / 4)) & 0xffff) as u16;
     }
 }
 
@@ -3238,7 +3172,6 @@ mod tests {
         // A corner far from both seams is untouched.
         assert_eq!(pic.sample(Plane::Luma, 0, 0), 120);
     }
-
     /// The edge map's per-CU strengths equal the §8.7.2.2 / .3 / .4
     /// full-grid derivation at every sampled position: every partition
     /// (incl. AMP), CB-boundary gating, nested transform splits, intra /
@@ -3349,6 +3282,154 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The segment-mask edge map of [`DeblockEdgeMap::add_cu`] against
+    /// the per-sample §8.7.2.2 / .3 / .4 derivations
+    /// ([`derive_edge_flags`], [`derive_boundary_strength`]): every
+    /// coding-block size, random transform splits, every partitioning,
+    /// boundary gates and a random motion field.
+    #[test]
+    fn add_cu_matches_the_per_sample_derivation() {
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        fn split(next: &mut dyn FnMut() -> u64, log2: u32) -> TransformSplit {
+            if log2 > 2 && !next().is_multiple_of(3) {
+                TransformSplit::Split(Box::new([
+                    split(next, log2 - 1),
+                    split(next, log2 - 1),
+                    split(next, log2 - 1),
+                    split(next, log2 - 1),
+                ]))
+            } else {
+                TransformSplit::Leaf
+            }
+        }
+        let modes = [
+            PartMode::Part2Nx2N,
+            PartMode::Part2NxN,
+            PartMode::PartNx2N,
+            PartMode::PartNxN,
+            PartMode::Part2NxnU,
+            PartMode::Part2NxnD,
+            PartMode::PartNLx2N,
+            PartMode::PartNRx2N,
+        ];
+        let params = DeblockCuParams {
+            qp_y: 30,
+            beta_offset_div2: 0,
+            tc_offset_div2: 0,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            chroma_array_type: 1,
+        };
+        for round in 0..600 {
+            let log2_cb_size = 3 + (round % 4) as u32;
+            let n_cbs = 1usize << log2_cb_size;
+            let (w, h) = (192usize, 192usize);
+            let mut field = MotionField::new(w, h);
+            for by in (0..h).step_by(4) {
+                for bx in (0..w).step_by(4) {
+                    let r = next();
+                    let cell = if r % 7 == 0 {
+                        MotionCell {
+                            is_intra: true,
+                            has_nonzero_coeff: false,
+                            pred_flag_l0: false,
+                            pred_flag_l1: false,
+                            ref_poc_l0: i32::MIN,
+                            ref_poc_l1: i32::MIN,
+                            mv_l0: [0, 0],
+                            mv_l1: [0, 0],
+                        }
+                    } else {
+                        let bi = r % 3 == 0;
+                        MotionCell {
+                            is_intra: false,
+                            has_nonzero_coeff: false,
+                            pred_flag_l0: true,
+                            pred_flag_l1: bi,
+                            ref_poc_l0: ((r >> 8) % 2) as i32,
+                            ref_poc_l1: if bi { ((r >> 9) % 2) as i32 } else { i32::MIN },
+                            mv_l0: [((r >> 12) % 3) as i32 * 3, ((r >> 16) % 2) as i32 * 4],
+                            mv_l1: if bi {
+                                [((r >> 20) % 3) as i32 * 3, 0]
+                            } else {
+                                [0, 0]
+                            },
+                        }
+                    };
+                    field.fill_rect(bx, by, 4, 4, cell);
+                    if r % 7 != 0 && (r >> 24) % 4 == 0 {
+                        field.mark_nonzero_coeff(bx, by, 4, 4);
+                    }
+                }
+            }
+            let x_cb = (next() % 2) as usize * 64;
+            let y_cb = (next() % 2) as usize * 64;
+            let desc = DeblockCuDesc {
+                cu: DeblockCu {
+                    x_cb,
+                    y_cb,
+                    log2_cb_size,
+                    params,
+                    qp_y_p_left: 30,
+                    qp_y_p_top: 30,
+                },
+                transform_split: split(&mut next, log2_cb_size),
+                part_mode: modes[(next() % 8) as usize],
+                filter_left: x_cb > 0 && next() % 4 != 0,
+                filter_top: y_cb > 0 && next() % 4 != 0,
+            };
+            let mut map = DeblockEdgeMap::new(w, h);
+            map.add_cu(&field, &desc);
+            for edge_type in [EdgeType::Vertical, EdgeType::Horizontal] {
+                let gate = match edge_type {
+                    EdgeType::Vertical => desc.filter_left,
+                    EdgeType::Horizontal => desc.filter_top,
+                };
+                let flags = derive_edge_flags(
+                    &desc.transform_split,
+                    desc.part_mode,
+                    log2_cb_size,
+                    edge_type,
+                    gate,
+                );
+                let bs = derive_boundary_strength(
+                    &field,
+                    x_cb,
+                    y_cb,
+                    log2_cb_size,
+                    edge_type,
+                    flags.edge_flags(),
+                    flags.tb_edge(),
+                );
+                let (step_x, step_y) = match edge_type {
+                    EdgeType::Vertical => (8, 4),
+                    EdgeType::Horizontal => (4, 8),
+                };
+                for y in (0..n_cbs).step_by(step_y) {
+                    for x in (0..n_cbs).step_by(step_x) {
+                        let got = match edge_type {
+                            EdgeType::Vertical => map.bs_vertical(x_cb + x, y_cb + y),
+                            EdgeType::Horizontal => map.bs_horizontal(x_cb + x, y_cb + y),
+                        };
+                        assert_eq!(
+                            got,
+                            bs.at(x, y),
+                            "round {round} {edge_type:?} log2 {log2_cb_size} at ({x}, {y})"
+                        );
                     }
                 }
             }

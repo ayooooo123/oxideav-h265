@@ -1575,7 +1575,6 @@ pub(crate) fn interp_luma_into16(
 
 /// [`interp_chroma_into`] into 16-bit intermediate samples (see
 /// [`interp_luma_into16`]).
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn interp_chroma_into16(
     plane: &RefPlane<'_>,
@@ -1663,56 +1662,351 @@ fn interp_block16<const TAPS: usize>(
             }
         };
         let out = &mut out[..w * h];
-        let bias = MID_BIAS as i16;
-        // One horizontal row at the picture's depth, less `sub`.
-        let hrow = |s: usize, o: &mut [i16], sub: i16| {
-            if narrow {
-                hpass_narrow::<TAPS>(&src[s..s + ww], &hk16, sub, o);
-            } else {
-                hpass_mid::<TAPS>(&src[s..s + ww], hk, shift1, sub, o);
-            }
+        let taps = Taps16 {
+            hk,
+            vk,
+            hk16: &hk16,
+            vk16: &vk16,
+            shift1,
+            shift3,
+            narrow,
         };
-        match (fx0, fy0) {
-            (true, true) => {
-                for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                    let s = base + (y + half) * stride + half;
-                    for (d, &v) in o.iter_mut().zip(&src[s..s + w]) {
-                        *d = ((v << shift3) as i16).wrapping_sub(bias);
-                    }
-                }
-            }
-            (false, true) => {
-                for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                    hrow(base + (y + half) * stride, o, bias);
-                }
-            }
-            (true, false) => {
-                for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                    let r: [&[u16]; TAPS] = core::array::from_fn(|t| {
-                        let s = base + (y + t) * stride + half;
-                        &src[s..s + w]
-                    });
-                    if narrow {
-                        vpass_narrow::<TAPS>(r, &vk16, bias, o);
-                    } else {
-                        vpass_mid::<TAPS, u16>(r, vk, shift1, MID_BIAS, o);
-                    }
-                }
-            }
-            (false, false) => {
-                rows.clear();
-                rows.resize(w * wh, 0);
-                for (j, r) in rows.chunks_exact_mut(w).enumerate() {
-                    hrow(base + j * stride, r, 0);
-                }
-                for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                    let r: [&[i16]; TAPS] =
-                        core::array::from_fn(|t| &rows[(y + t) * w..(y + t + 1) * w]);
-                    vpass_mid::<TAPS, i16>(r, vk, 6, MID_BIAS, o);
+        // The common block widths run on rows of a fixed length (no
+        // trip count, no remainder loop); any other width takes the
+        // general row kernels.
+        let phase = (fx0, fy0);
+        match w {
+            4 => filter16_fixed::<TAPS, 4>(src, stride, base, &taps, phase, rows, out),
+            8 => filter16_fixed::<TAPS, 8>(src, stride, base, &taps, phase, rows, out),
+            16 => filter16_fixed::<TAPS, 16>(src, stride, base, &taps, phase, rows, out),
+            32 => filter16_fixed::<TAPS, 32>(src, stride, base, &taps, phase, rows, out),
+            64 => filter16_fixed::<TAPS, 64>(src, stride, base, &taps, phase, rows, out),
+            _ => filter16_any::<TAPS>(src, stride, base, &taps, phase, w, rows, out),
+        }
+    });
+}
+
+/// The filters and shifts of one [`interp_block16`] call.
+struct Taps16<'a, const TAPS: usize> {
+    hk: &'a [i32; TAPS],
+    vk: &'a [i32; TAPS],
+    hk16: &'a [i16; TAPS],
+    vk16: &'a [i16; TAPS],
+    shift1: i32,
+    shift3: i32,
+    /// 8-bit samples: the one-dimensional stages sum in 16 bits.
+    narrow: bool,
+}
+
+/// Make `rows` hold at least `len` entries (its contents are scratch).
+#[inline]
+fn grow_rows(rows: &mut Vec<i16>, len: usize) {
+    if rows.len() < len {
+        rows.resize(len, 0);
+    }
+}
+
+/// [`interp_block16`] over a `W`-sample-wide block: `src[ base.. ]` is
+/// the `(W + TAPS − 1)`-wide reference window at pitch `stride`, `out`
+/// the `W`-pitch result. One function per filter length and width
+/// (not folded into the caller), so each is compiled on its own.
+#[inline(never)]
+fn filter16_fixed<const TAPS: usize, const W: usize>(
+    src: &[u16],
+    stride: usize,
+    base: usize,
+    taps: &Taps16<'_, TAPS>,
+    (fx0, fy0): (bool, bool),
+    rows: &mut Vec<i16>,
+    out: &mut [i16],
+) {
+    let half = TAPS / 2 - 1;
+    let bias = MID_BIAS as i16;
+    let (out, _) = out.as_chunks_mut::<W>();
+    let h = out.len();
+    // Row `j` of the window, from column `x`, `n` samples.
+    let win = |j: usize, x: usize, n: usize| -> &[u16] {
+        let s = base + j * stride + x;
+        &src[s..s + n]
+    };
+    match (fx0, fy0) {
+        (true, true) => {
+            let shift3 = taps.shift3;
+            for (y, o) in out.iter_mut().enumerate() {
+                let s: &[u16; W] = win(y + half, half, W).try_into().expect("row");
+                for (d, &v) in o.iter_mut().zip(s) {
+                    *d = ((v << shift3) as i16).wrapping_sub(bias);
                 }
             }
         }
-    });
+        (false, true) => {
+            if taps.narrow {
+                for (y, o) in out.iter_mut().enumerate() {
+                    h_row_narrow::<TAPS, W>(win(y + half, 0, W + TAPS - 1), taps.hk16, bias, o);
+                }
+            } else {
+                for (y, o) in out.iter_mut().enumerate() {
+                    h_row_mid::<TAPS, W>(
+                        win(y + half, 0, W + TAPS - 1),
+                        taps.hk16,
+                        taps.shift1,
+                        bias,
+                        o,
+                    );
+                }
+            }
+        }
+        (true, false) => {
+            for (y, o) in out.iter_mut().enumerate() {
+                let r: [&[u16; W]; TAPS] =
+                    core::array::from_fn(|t| win(y + t, half, W).try_into().expect("row"));
+                if taps.narrow {
+                    v_row_narrow::<TAPS, W>(&r, taps.vk16, bias, o);
+                } else {
+                    v_row_mid::<TAPS, W, u16>(&r, taps.vk16, taps.shift1, MID_BIAS, o);
+                }
+            }
+        }
+        (false, false) => {
+            let wh = h + TAPS - 1;
+            grow_rows(rows, W * wh);
+            let (mid, _) = rows[..W * wh].as_chunks_mut::<W>();
+            if taps.narrow {
+                for (j, r) in mid.iter_mut().enumerate() {
+                    h_row_narrow::<TAPS, W>(win(j, 0, W + TAPS - 1), taps.hk16, 0, r);
+                }
+            } else {
+                for (j, r) in mid.iter_mut().enumerate() {
+                    h_row_mid::<TAPS, W>(win(j, 0, W + TAPS - 1), taps.hk16, taps.shift1, 0, r);
+                }
+            }
+            for (y, o) in out.iter_mut().enumerate() {
+                let r: [&[i16; W]; TAPS] = core::array::from_fn(|t| &mid[y + t]);
+                v_row_mid::<TAPS, W, i16>(&r, taps.vk16, 6, MID_BIAS, o);
+            }
+        }
+    }
+}
+
+/// One horizontal filter row of 8-bit samples over a fixed width,
+/// summed in 16 bits, less `sub` (`src` holds `W + TAPS − 1` samples).
+/// Each output sample is written as one expression over the `TAPS`
+/// shifted views of the row, the form that compiles to a vector
+/// multiply-accumulate per tap.
+#[inline(always)]
+fn h_row_narrow<const TAPS: usize, const W: usize>(
+    src: &[u16],
+    k: &[i16; TAPS],
+    sub: i16,
+    out: &mut [i16; W],
+) {
+    let taps: [&[u16; W]; TAPS] = core::array::from_fn(|t| src[t..t + W].try_into().expect("row"));
+    v_row_narrow::<TAPS, W>(&taps, k, sub, out);
+}
+
+/// One horizontal filter row over a fixed width with a 32-bit sum,
+/// `>> shift1`, less `sub`.
+#[inline(always)]
+fn h_row_mid<const TAPS: usize, const W: usize>(
+    src: &[u16],
+    k: &[i16; TAPS],
+    shift1: i32,
+    sub: i16,
+    out: &mut [i16; W],
+) {
+    let taps: [&[u16; W]; TAPS] = core::array::from_fn(|t| src[t..t + W].try_into().expect("row"));
+    v_row_mid::<TAPS, W, u16>(&taps, k, shift1, i32::from(sub), out);
+}
+
+/// One vertical filter row over fixed-width rows of 8-bit samples,
+/// summed in 16 bits, less `sub`.
+///
+/// Two spellings of the same sums: a long row is one loop over the
+/// samples with the taps written out (a loop the compiler turns into
+/// a multiply-accumulate per tap over whole vectors); a short row is
+/// too short a loop for that and accumulates tap by tap into an
+/// eight-sample array instead. Which rows count as long was measured
+/// per filter length.
+#[inline(always)]
+fn v_row_narrow<const TAPS: usize, const W: usize>(
+    rows: &[&[u16; W]; TAPS],
+    k: &[i16; TAPS],
+    sub: i16,
+    out: &mut [i16; W],
+) {
+    if W >= 32 || (W == 16 && TAPS == 8) {
+        for (i, d) in out.iter_mut().enumerate() {
+            let mut acc = 0i16;
+            for (r, &kt) in rows.iter().zip(k) {
+                acc = acc.wrapping_add(kt.wrapping_mul(r[i] as i16));
+            }
+            *d = acc.wrapping_sub(sub);
+        }
+    } else {
+        // Eight samples at a time (a four-sample row is its own
+        // remainder).
+        let (blocks, tail) = out.as_chunks_mut::<8>();
+        for (b, o) in blocks.iter_mut().enumerate() {
+            let mut acc = [0i16; 8];
+            for (r, &kt) in rows.iter().zip(k) {
+                let s: &[u16; 8] = r[b * 8..b * 8 + 8].try_into().expect("lanes");
+                for (a, &v) in acc.iter_mut().zip(s) {
+                    *a = a.wrapping_add(kt.wrapping_mul(v as i16));
+                }
+            }
+            for (d, &a) in o.iter_mut().zip(&acc) {
+                *d = a.wrapping_sub(sub);
+            }
+        }
+        let x0 = W - tail.len();
+        let mut acc = [0i16; 4];
+        for (r, &kt) in rows.iter().zip(k) {
+            for (a, &v) in acc.iter_mut().zip(&r[x0..]) {
+                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
+            }
+        }
+        for (d, &a) in tail.iter_mut().zip(&acc) {
+            *d = a.wrapping_sub(sub);
+        }
+    }
+}
+
+/// One vertical filter row over fixed-width rows with a 32-bit sum,
+/// `>> shift`, less `sub` (the two spellings of [`v_row_narrow`]).
+#[inline(always)]
+fn v_row_mid<const TAPS: usize, const W: usize, T: Lane16>(
+    rows: &[&[T; W]; TAPS],
+    k: &[i16; TAPS],
+    shift: i32,
+    sub: i32,
+    out: &mut [i16; W],
+) {
+    if W >= 32 || (W == 16 && TAPS == 8) {
+        for (i, d) in out.iter_mut().enumerate() {
+            let mut acc = 0i32;
+            for (r, &kt) in rows.iter().zip(k) {
+                acc += i32::from(kt) * i32::from(r[i].s16());
+            }
+            *d = ((acc >> shift) - sub) as i16;
+        }
+    } else {
+        let (blocks, tail) = out.as_chunks_mut::<8>();
+        for (b, o) in blocks.iter_mut().enumerate() {
+            let mut acc = [0i32; 8];
+            for (r, &kt) in rows.iter().zip(k) {
+                let s: &[T; 8] = r[b * 8..b * 8 + 8].try_into().expect("lanes");
+                for (a, &v) in acc.iter_mut().zip(s) {
+                    *a += i32::from(kt) * i32::from(v.s16());
+                }
+            }
+            for (d, &a) in o.iter_mut().zip(&acc) {
+                *d = ((a >> shift) - sub) as i16;
+            }
+        }
+        let x0 = W - tail.len();
+        let mut acc = [0i32; 4];
+        for (r, &kt) in rows.iter().zip(k) {
+            for (a, &v) in acc.iter_mut().zip(&r[x0..]) {
+                *a += i32::from(kt) * i32::from(v.s16());
+            }
+        }
+        for (d, &a) in tail.iter_mut().zip(&acc) {
+            *d = ((a >> shift) - sub) as i16;
+        }
+    }
+}
+
+/// A sample or intermediate value of the 16-bit path as a signed
+/// 16-bit lane: the 32-bit sums then multiply two sign-extended 16-bit
+/// operands (one widening multiply-accumulate per tap). A picture
+/// sample qualifies because the path is limited to 12-bit pictures
+/// ([`mid_fits_16`]).
+trait Lane16: Copy {
+    fn s16(self) -> i16;
+}
+
+impl Lane16 for i16 {
+    #[inline(always)]
+    fn s16(self) -> i16 {
+        self
+    }
+}
+
+impl Lane16 for u16 {
+    #[inline(always)]
+    fn s16(self) -> i16 {
+        self as i16
+    }
+}
+
+/// [`interp_block16`] over a block of any width `w`.
+#[allow(clippy::too_many_arguments)]
+fn filter16_any<const TAPS: usize>(
+    src: &[u16],
+    stride: usize,
+    base: usize,
+    taps: &Taps16<'_, TAPS>,
+    (fx0, fy0): (bool, bool),
+    w: usize,
+    rows: &mut Vec<i16>,
+    out: &mut [i16],
+) {
+    let half = TAPS / 2 - 1;
+    let ww = w + TAPS - 1;
+    let h = out.len() / w;
+    let wh = h + TAPS - 1;
+    let (hk, vk, shift1, shift3, narrow) =
+        (taps.hk, taps.vk, taps.shift1, taps.shift3, taps.narrow);
+    let (hk16, vk16) = (taps.hk16, taps.vk16);
+    let bias = MID_BIAS as i16;
+    // One horizontal row at the picture's depth, less `sub`.
+    let hrow = |s: usize, o: &mut [i16], sub: i16| {
+        if narrow {
+            hpass_narrow::<TAPS>(&src[s..s + ww], hk16, sub, o);
+        } else {
+            hpass_mid::<TAPS>(&src[s..s + ww], hk, shift1, sub, o);
+        }
+    };
+    match (fx0, fy0) {
+        (true, true) => {
+            for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                let s = base + (y + half) * stride + half;
+                for (d, &v) in o.iter_mut().zip(&src[s..s + w]) {
+                    *d = ((v << shift3) as i16).wrapping_sub(bias);
+                }
+            }
+        }
+        (false, true) => {
+            for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                hrow(base + (y + half) * stride, o, bias);
+            }
+        }
+        (true, false) => {
+            for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                let r: [&[u16]; TAPS] = core::array::from_fn(|t| {
+                    let s = base + (y + t) * stride + half;
+                    &src[s..s + w]
+                });
+                if narrow {
+                    vpass_narrow::<TAPS>(r, vk16, bias, o);
+                } else {
+                    vpass_mid::<TAPS, u16>(r, vk, shift1, MID_BIAS, o);
+                }
+            }
+        }
+        (false, false) => {
+            grow_rows(rows, w * wh);
+            let rows = &mut rows[..w * wh];
+            for (j, r) in rows.chunks_exact_mut(w).enumerate() {
+                hrow(base + j * stride, r, 0);
+            }
+            for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                let r: [&[i16]; TAPS] =
+                    core::array::from_fn(|t| &rows[(y + t) * w..(y + t + 1) * w]);
+                vpass_mid::<TAPS, i16>(r, vk, 6, MID_BIAS, o);
+            }
+        }
+    }
 }
 
 /// Lanes per step of the 16-bit row kernels: the rows are filtered
@@ -2473,14 +2767,15 @@ mod tests {
         }
     }
 
-    /// Chroma flat plane interpolates to the constant value (each 4-tap
-    /// kernel sums to 64) for all 8x8 eighth-pel phases.
     /// The 16-bit block filters produce the 32-bit filters' samples at
     /// every depth they serve, phase and block position (inside the
     /// plane and across every edge).
     #[test]
     fn mid16_filters_match_the_wide_filters() {
-        let (pw, ph) = (40usize, 36usize);
+        // Every width with a row kernel of its own (4 .. 64), widths
+        // on the general rows (2, 6, 12, 24, 48), inside the plane and
+        // across each of its edges.
+        let (pw, ph) = (104usize, 88usize);
         let mut saw_past_i16 = false;
         for bd in [8u8, 9, 10, 12] {
             let max = (1u32 << bd) - 1;
@@ -2520,6 +2815,17 @@ mod tests {
                     (30, 28, 16, 16),
                     (0, 20, 4, 8),
                     (36, 0, 8, 4),
+                    (9, 10, 32, 32),
+                    (20, 12, 64, 64),
+                    (-7, 40, 32, 16),
+                    (60, 70, 64, 32),
+                    (90, -4, 32, 8),
+                    (17, 9, 2, 2),
+                    (5, 6, 6, 8),
+                    (40, 30, 12, 16),
+                    (13, 50, 24, 32),
+                    (50, 5, 48, 64),
+                    (100, 80, 4, 4),
                 ] {
                     for fy in 0..4 {
                         for fx in 0..4 {

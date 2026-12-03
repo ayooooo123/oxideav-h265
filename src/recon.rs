@@ -34,11 +34,12 @@ use crate::intra_pred::{
     Component as IpComponent, INTRA_DC, IntraPredError, IntraPredParams, MarkedReferenceSamples,
     intra_predict_with_substitution,
 };
-use crate::picture::{Picture, Plane, clip1, sub_wh_c};
+use crate::picture::{Picture, Plane, sub_wh_c};
 use crate::scaling_list::ScalingFactors;
 use crate::slice_data::{CodingQuadtree, CodingTreeUnit, CodingUnit, IntraLumaMode};
 use crate::transform::{
     BlockParams, Component as TfComponent, PredMode, TransformError, rdpcm_accumulate,
+    residual_block_into_with_extent,
 };
 use crate::transform_tree::TransformTree;
 use crate::transform_unit::TransformUnit;
@@ -528,10 +529,11 @@ impl<'a> CcpInput<'a> {
 /// into `pic`. `(xb, yb)` is the plane-coordinate top-left; `pred_mode`
 /// is the §8.4.x prediction mode for the plane's component.
 ///
-/// Returns the final residual array (post-§8.6.5/§8.6.6 modification)
-/// so a 4:4:4 caller can feed the luma residual into the chroma
-/// blocks' §8.6.6 cross-component prediction; `None` when the block
-/// carried no residual at all.
+/// The final residual array (post-§8.6.5/§8.6.6 modification) is left
+/// in `res_buf[ .. nTbS² ]` so a 4:4:4 caller can feed the luma
+/// residual into the chroma blocks' §8.6.6 cross-component prediction;
+/// returns `false` when the block carried no residual at all (the
+/// array is then unspecified).
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_intra_block(
     pic: &mut Picture,
@@ -549,96 +551,48 @@ fn reconstruct_intra_block(
     transquant_bypass: bool,
     transform_skip: bool,
     ccp: Option<CcpInput<'_>>,
-    keep_residual: bool,
-) -> Result<Option<Vec<i32>>, ReconError> {
-    std::thread_local! {
-        static INTRA_RES_BUF: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    if !keep_residual && ccp.is_none() {
-        if let Some(rb) = residual {
-            return INTRA_RES_BUF.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                let count = n_tbs * n_tbs;
-                if buf.len() < count {
-                    buf.resize(count, 0);
-                }
-                let out = &mut buf[..count];
-                intra_residual_array_into(
-                    params,
-                    cidx,
-                    n_tbs,
-                    pred_mode_intra,
-                    &rb.levels,
-                    qp,
-                    transquant_bypass,
-                    transform_skip,
-                    residual_support(rb),
-                    out,
-                )?;
-                predict_add_store(
-                    pic,
-                    params,
-                    ctx,
-                    plane,
-                    ip_component,
-                    xb,
-                    yb,
-                    n_tbs,
-                    pred_mode_intra,
-                    transquant_bypass,
-                    Some(&*out),
-                )?;
-                Ok(None)
-            });
-        }
-        predict_add_store(
-            pic,
-            params,
-            ctx,
-            plane,
-            ip_component,
-            xb,
-            yb,
-            n_tbs,
-            pred_mode_intra,
-            transquant_bypass,
-            None,
-        )?;
-        return Ok(None);
-    }
-    // §8.6.2 residual array (zero when the block has no coded coeffs).
-    let res: Option<Vec<i32>> = match residual.map(|rb| rb.levels.as_slice()) {
-        Some(levels) => Some(intra_residual_array(
+    res_buf: &mut [i32],
+) -> Result<bool, ReconError> {
+    // A transform block is at most 32x32 (§7.4.3.2.1); the scratch
+    // arrays are sized for that.
+    let Some(res_buf) = res_buf.get_mut(..n_tbs * n_tbs) else {
+        return Err(TransformError::InvalidBlockSize(n_tbs).into());
+    };
+    // §8.6.2 residual array (absent when the block has no coded coeffs).
+    let mut has_res = false;
+    if let Some(rb) = residual {
+        intra_residual_into(
             params,
             cidx,
             n_tbs,
             pred_mode_intra,
-            levels,
+            &rb.levels,
             qp,
             transquant_bypass,
             transform_skip,
-        )?),
-        None => None,
-    };
+            residual_support(rb),
+            res_buf,
+        )?;
+        has_res = true;
+    }
 
     // §8.4.4.1 step 8: cross-component prediction modifies the chroma
     // residual from the co-located luma residual (after the step-7
     // §8.6.5 modification, before the §8.6.7 add). A block with no
     // coded chroma residual still receives the scaled luma residual.
-    let res = match ccp {
-        Some(c) => {
-            let mut r = res.unwrap_or_else(|| vec![0i32; n_tbs * n_tbs]);
-            apply_cross_comp_pred(
-                &mut r,
-                c.luma_residual,
-                c.res_scale_val,
-                params.bit_depth_luma,
-                params.bit_depth_chroma,
-            );
-            Some(r)
+    if let Some(c) = ccp {
+        if !has_res {
+            res_buf.fill(0);
+            has_res = true;
         }
-        None => res,
-    };
+        apply_cross_comp_pred(
+            res_buf,
+            c.luma_residual,
+            c.res_scale_val,
+            params.bit_depth_luma,
+            params.bit_depth_chroma,
+        );
+    }
 
     predict_add_store(
         pic,
@@ -651,9 +605,22 @@ fn reconstruct_intra_block(
         n_tbs,
         pred_mode_intra,
         transquant_bypass,
-        res.as_deref(),
+        has_res.then_some(&*res_buf),
     )?;
-    Ok(res)
+    Ok(has_res)
+}
+
+/// A zeroed scratch block of at least `n_tbs²` samples on the stack,
+/// sized by the block (a 4x4 / 8x8 block does not pay for a 32x32
+/// one).
+#[inline(always)]
+fn with_block_buf<R>(n_tbs: usize, f: impl FnOnce(&mut [i32]) -> R) -> R {
+    match n_tbs {
+        0..=4 => f(&mut [0i32; 16]),
+        5..=8 => f(&mut [0i32; 64]),
+        9..=16 => f(&mut [0i32; 256]),
+        _ => f(&mut [0i32; 1024]),
+    }
 }
 
 /// §8.6.2 + §8.6.5 — dequantize / inverse-transform one intra block's
@@ -670,8 +637,8 @@ fn intra_residual_array(
     transquant_bypass: bool,
     transform_skip: bool,
 ) -> Result<Vec<i32>, ReconError> {
-    let mut r = vec![0; n_tbs * n_tbs];
-    intra_residual_array_into(
+    let mut r = vec![0i32; n_tbs * n_tbs];
+    intra_residual_into(
         params,
         cidx,
         n_tbs,
@@ -686,8 +653,9 @@ fn intra_residual_array(
     Ok(r)
 }
 
+/// [`intra_residual_array`] into `r` (`nTbS²` samples).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn intra_residual_array_into(
+fn intra_residual_into(
     params: &ReconParams,
     cidx: TfComponent,
     n_tbs: usize,
@@ -715,7 +683,7 @@ pub(crate) fn intra_residual_array_into(
         transform_skip_rotation_enabled: params.transform_skip_rotation_enabled,
     };
     let m = scaling_matrix(params, n_tbs, PredMode::Intra, cidx, transform_skip);
-    crate::transform::residual_block_into(levels, m, bp, extent, r)?;
+    residual_block_into_with_extent(levels, m, bp, extent, r)?;
     // §8.4.4.1: residualDpcm — implicit RDPCM applies the §8.6.5
     // directional residual modification to intra blocks in
     // transform-skip / transquant-bypass form whose prediction mode is
@@ -748,7 +716,6 @@ fn predict_add_store(
     res: Option<&[i32]>,
 ) -> Result<(), ReconError> {
     let bit_depth = pic.bit_depth(plane);
-    let marked = gather_reference_samples(pic, ctx, plane, xb, yb, n_tbs);
     // §8.4.4.2.6: disableIntraBoundaryFilter is 1 when
     // intra_boundary_filtering_disabled_flag is 1, or when
     // implicit_rdpcm_enabled_flag and cu_transquant_bypass_flag are
@@ -768,9 +735,39 @@ fn predict_add_store(
         chroma_array_type_3: params.chroma_array_type == 3,
         disable_boundary_filter,
     };
-    let pred = intra_predict_with_substitution(&marked, &ip_params)?;
+    // The allocation-free path covers every block the syntax can
+    // produce (a square 4 / 8 / 16 / 32 block, a Table 8-1 mode); the
+    // general pipeline stays behind it.
+    if matches!(n_tbs, 4 | 8 | 16 | 32) && pred_mode_intra <= 34 && (8..=16).contains(&bit_depth) {
+        let mut refs = crate::intra_pred::Refs::empty();
+        gather_refs(pic, ctx, plane, xb, yb, n_tbs, &mut refs);
+        refs.substitute_marked(bit_depth);
+        with_block_buf(n_tbs, |pred| {
+            crate::intra_pred::predict_from_refs(&refs, &ip_params, pred);
+            add_store(pic, plane, xb, yb, n_tbs, bit_depth, pred, res);
+        });
+    } else {
+        let marked = gather_reference_samples(pic, ctx, plane, xb, yb, n_tbs);
+        let pred = intra_predict_with_substitution(&marked, &ip_params)?;
+        add_store(pic, plane, xb, yb, n_tbs, bit_depth, &pred, res);
+    }
+    Ok(())
+}
 
-    // §8.4.4.1 / §8.6.7: recSamples = Clip1( predSamples + resSamples ).
+/// §8.4.4.1 / §8.6.7: `recSamples = Clip1( predSamples + resSamples )`
+/// for one `nTbS`x`nTbS` block at plane position `( xb, yb )`.
+#[allow(clippy::too_many_arguments)]
+fn add_store(
+    pic: &mut Picture,
+    plane: Plane,
+    xb: usize,
+    yb: usize,
+    n_tbs: usize,
+    bit_depth: u8,
+    pred: &[i32],
+    res: Option<&[i32]>,
+) {
+    let max_val = (1i32 << bit_depth) - 1;
     let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
     for y in 0..n_tbs {
         let o = (yb + y - oy) * stride + (xb - ox);
@@ -780,17 +777,119 @@ fn predict_add_store(
             Some(r) => {
                 let rrow = &r[y * n_tbs..(y + 1) * n_tbs];
                 for ((d, &p), &r) in row.iter_mut().zip(prow).zip(rrow) {
-                    *d = clip1(p + r, bit_depth) as u16;
+                    *d = (p + r).clamp(0, max_val) as u16;
                 }
             }
             None => {
                 for (d, &p) in row.iter_mut().zip(prow) {
-                    *d = clip1(p, bit_depth) as u16;
+                    *d = p.clamp(0, max_val) as u16;
                 }
             }
         }
     }
-    Ok(())
+}
+
+/// [`gather_reference_samples`] into fixed arrays: `refs.left[ 0 ]` is
+/// the corner `p[ −1 ][ −1 ]`, `refs.left[ 1 + y ] = p[ −1 ][ y ]`,
+/// `refs.top[ 1 + x ] = p[ x ][ −1 ]`, a sample that is not available
+/// for intra prediction marked [`crate::intra_pred::REF_UNAVAILABLE`].
+fn gather_refs(
+    pic: &Picture,
+    ctx: &ReconCtx,
+    plane: Plane,
+    xb: usize,
+    yb: usize,
+    n_tbs: usize,
+    refs: &mut crate::intra_pred::Refs,
+) {
+    use crate::intra_pred::REF_UNAVAILABLE;
+    let (pw, ph) = pic.plane_dims(plane);
+    let (sub_w, sub_h) = match plane {
+        Plane::Luma => (1, 1),
+        Plane::Cb | Plane::Cr => sub_wh_c(pic.chroma_array_type()),
+    };
+    // One §6.4.1 test per 4x4 luma min block (see
+    // `gather_reference_samples`), the current block's side of it
+    // derived once.
+    let probe = ctx.tiling.probe((xb * sub_w) as u32, (yb * sub_h) as u32);
+    let avail = |x: i64, y: i64| -> bool {
+        if x < 0 || y < 0 || (x as usize) >= pw || (y as usize) >= ph {
+            return false;
+        }
+        let (xl, yl) = (x as usize * sub_w, y as usize * sub_h);
+        probe.available(xl as i32, yl as i32, |ctb_rs| ctx.slice_addr_of(ctb_rs))
+            // §8.4.4.2.1: CuPredMode[ xNbY ][ yNbY ] != MODE_INTRA with
+            // constrained_intra_pred_flag == 1 ⇒ not available.
+            && (!ctx.constrained_intra || ctx.field.is_intra_at(xl, yl))
+    };
+    let pi = match plane {
+        Plane::Luma => 0,
+        Plane::Cb => 1,
+        Plane::Cr => 2,
+    };
+    let (x0, y0, _) = pic.band(plane);
+    let (buf, stride) = pic.plane_slice(plane);
+    refs.n = n_tbs;
+    let n2 = 2 * n_tbs;
+    // The row above, with the plane column of its first entry: the
+    // saved unfiltered line (a whole plane row) when a row-progressive
+    // decode has already filtered the picture's, else the picture row
+    // (stored from the band's first column).
+    let saved = ctx
+        .unfiltered_above
+        .as_ref()
+        .map(|lines| &lines[pi])
+        .filter(|(y, _)| yb > 0 && *y == yb - 1);
+    let (above, above_x0): (Option<&[u16]>, usize) = match saved {
+        Some((_, line)) => (Some(&line[..]), 0),
+        // A band stores no row above its first (the tile or slice
+        // above is not available to it either).
+        None if yb > y0 => {
+            let o = (yb - 1 - y0) * stride;
+            (buf.get(o..o + stride), x0)
+        }
+        None => (None, 0),
+    };
+    // Corner p[−1][−1].
+    refs.left[0] = match above {
+        Some(row) if avail(xb as i64 - 1, yb as i64 - 1) => i32::from(row[xb - 1 - above_x0]),
+        _ => REF_UNAVAILABLE,
+    };
+    // Left column p[−1][0 .. 2*nTbS−1].
+    let unit_v = (4 / sub_h).max(1);
+    let mut y = 0usize;
+    while y < n2 {
+        let run = unit_v.min(n2 - y);
+        if avail(xb as i64 - 1, (yb + y) as i64) {
+            let mut o = (yb + y - y0) * stride + (xb - 1 - x0);
+            for d in &mut refs.left[1 + y..1 + y + run] {
+                *d = i32::from(buf[o]);
+                o += stride;
+            }
+        } else {
+            refs.left[1 + y..1 + y + run].fill(REF_UNAVAILABLE);
+        }
+        y += run;
+    }
+    // Top row p[0 .. 2*nTbS−1][−1].
+    let unit_h = (4 / sub_w).max(1);
+    let mut x = 0usize;
+    while x < n2 {
+        let run = unit_h.min(n2 - x);
+        match above {
+            Some(row) if avail((xb + x) as i64, yb as i64 - 1) => {
+                let s = xb + x - above_x0;
+                for (d, &v) in refs.top[1 + x..1 + x + run]
+                    .iter_mut()
+                    .zip(&row[s..s + run])
+                {
+                    *d = i32::from(v);
+                }
+            }
+            _ => refs.top[1 + x..1 + x + run].fill(REF_UNAVAILABLE),
+        }
+        x += run;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +1043,25 @@ pub fn reconstruct_inter_pu_weighted(
     Ok(())
 }
 
+/// The §8.5.3.3.4 combine of one component.
+#[derive(Debug, Clone, Copy)]
+enum Combine {
+    /// §8.5.3.3.4.2 default weighting.
+    Default,
+    /// §8.5.3.3.4.3 explicit `(log2WeightDenom, w0, o0, w1, o1)`.
+    Explicit(u8, i32, i32, i32, i32),
+}
+
+thread_local! {
+    /// Per-thread L0 / L1 intermediate prediction arrays.
+    static MC_SCRATCH: core::cell::RefCell<(Vec<i32>, Vec<i32>)> =
+        const { core::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// The same at 16-bit intermediate precision (the default combine
+    /// of pictures up to 12 bits).
+    static MC_SCRATCH16: core::cell::RefCell<(Vec<i16>, Vec<i16>)> =
+        const { core::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// §8.5.3.3 — write one inter prediction unit's motion-compensated
 /// prediction samples for the PU rectangle `(xPb, yPb, nPbW, nPbH)` into
 /// `pic`. A coding unit's residual is added afterwards, transform block by
@@ -957,35 +1075,521 @@ pub(crate) fn predict_inter_pu_into(
     weights: Option<&crate::inter_pred::PuWeights>,
 ) -> Result<(), ReconError> {
     let cat = params.chroma_array_type;
-    // Build the §8.5.3.3.2 reference planes for each used list.
-    let lp0 = build_list_prediction(&l0, params)?;
-    let lp1 = build_list_prediction(&l1, params)?;
-    let geom = InterPredGeometry {
-        x_pb: x_pb as i32,
-        y_pb: y_pb as i32,
-        n_pb_w,
-        n_pb_h,
-        chroma_array_type: cat,
-        bit_depth_luma: params.bit_depth_luma,
-        bit_depth_chroma: params.bit_depth_chroma,
-    };
-    crate::inter_pred::for_each_plane_prediction(&lp0, &lp1, &geom, weights, |c_idx, pred| {
-        let (plane, x0, y0) = match c_idx {
-            0 => (Plane::Luma, x_pb, y_pb),
-            c => {
-                let (sw, sh) = sub_wh_c(cat);
-                let plane = if c == 1 { Plane::Cb } else { Plane::Cr };
-                (plane, x_pb / sw, y_pb / sh)
-            }
+    if crate::simd::enabled() {
+        // Build the §8.5.3.3.2 reference planes for each used list.
+        let lp0 = build_list_prediction(&l0, params)?;
+        let lp1 = build_list_prediction(&l1, params)?;
+        let geom = InterPredGeometry {
+            x_pb: x_pb as i32,
+            y_pb: y_pb as i32,
+            n_pb_w,
+            n_pb_h,
+            chroma_array_type: cat,
+            bit_depth_luma: params.bit_depth_luma,
+            bit_depth_chroma: params.bit_depth_chroma,
         };
-        let (w, h) = pred.size();
-        let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
-        for y in 0..h {
-            let o = (y0 + y - oy) * stride + (x0 - ox);
-            pred.row(y, &mut buf[o..o + w]);
+        return crate::inter_pred::for_each_plane_prediction(
+            &lp0,
+            &lp1,
+            &geom,
+            weights,
+            |c_idx, pred| {
+                let (plane, x0, y0) = match c_idx {
+                    0 => (Plane::Luma, x_pb, y_pb),
+                    c => {
+                        let (sw, sh) = sub_wh_c(cat);
+                        let plane = if c == 1 { Plane::Cb } else { Plane::Cr };
+                        (plane, x_pb / sw, y_pb / sh)
+                    }
+                };
+                let (w, h) = pred.size();
+                let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
+                for y in 0..h {
+                    let o = (y0 + y - oy) * stride + (x0 - ox);
+                    pred.row(y, &mut buf[o..o + w]);
+                }
+            },
+        )
+        .map_err(ReconError::InterPred);
+    }
+
+    for bd in [params.bit_depth_luma, params.bit_depth_chroma] {
+        if !(8..=16).contains(&bd) {
+            return Err(ReconError::InterPred(
+                crate::inter_pred::InterPredError::InvalidBitDepth(bd),
+            ));
         }
-    })
-    .map_err(ReconError::InterPred)
+    }
+    let lists = [l0, l1];
+    for list in &lists {
+        let reference = list.ref_pic;
+        if list.pred_flag
+            && (reference.chroma_array_type() != cat
+                || reference.bit_depth(Plane::Luma) != params.bit_depth_luma
+                || (cat != 0 && reference.bit_depth(Plane::Cb) != params.bit_depth_chroma))
+        {
+            return Err(ReconError::InterPred(
+                crate::inter_pred::InterPredError::ReferenceFormatMismatch,
+            ));
+        }
+    }
+    fn ref_plane<'a>(
+        list: &ResolvedList<'a>,
+        plane: Plane,
+    ) -> Result<Option<RefPlane<'a>>, ReconError> {
+        if !list.pred_flag {
+            return Ok(None);
+        }
+        RefPlane::of_picture(list.ref_pic, plane)
+            .map(Some)
+            .map_err(ReconError::InterPred)
+    }
+    let all = [Plane::Luma, Plane::Cb, Plane::Cr];
+    let n_planes = if cat != 0 { 3 } else { 1 };
+    let mut planes: [(Plane, [Option<RefPlane<'_>>; 2]); 3] = [(Plane::Luma, [None, None]); 3];
+    for (slot, &plane) in planes.iter_mut().zip(&all).take(n_planes) {
+        *slot = (
+            plane,
+            [ref_plane(&lists[0], plane)?, ref_plane(&lists[1], plane)?],
+        );
+    }
+    let (sw, sh) = if cat != 0 { sub_wh_c(cat) } else { (1, 1) };
+    for (ci, (plane, refs)) in planes.iter().take(n_planes).enumerate() {
+        let luma = ci == 0;
+        let (x0, y0, w, h) = if luma {
+            (x_pb, y_pb, n_pb_w, n_pb_h)
+        } else {
+            (x_pb / sw, y_pb / sh, n_pb_w / sw, n_pb_h / sh)
+        };
+        let combine = match weights {
+            None => Combine::Default,
+            Some(wp) => match plane {
+                Plane::Luma => Combine::Explicit(
+                    wp.luma_log2_weight_denom,
+                    wp.l0.w_luma,
+                    wp.l0.o_luma,
+                    wp.l1.w_luma,
+                    wp.l1.o_luma,
+                ),
+                Plane::Cb => Combine::Explicit(
+                    wp.chroma_log2_weight_denom,
+                    wp.l0.w_cb,
+                    wp.l0.o_cb,
+                    wp.l1.w_cb,
+                    wp.l1.o_cb,
+                ),
+                Plane::Cr => Combine::Explicit(
+                    wp.chroma_log2_weight_denom,
+                    wp.l0.w_cr,
+                    wp.l0.o_cr,
+                    wp.l1.w_cr,
+                    wp.l1.o_cr,
+                ),
+            },
+        };
+        let bit_depth = pic.bit_depth(*plane);
+        if crate::inter_pred::mid_fits_16(bit_depth) {
+            // The combine at 16-bit intermediate precision: the same
+            // samples from narrower arrays.
+            MC_SCRATCH16.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let (p0, p1) = &mut *guard;
+                for (li, buf) in [&mut *p0, &mut *p1].into_iter().enumerate() {
+                    let Some(rp) = refs[li].as_ref() else {
+                        continue;
+                    };
+                    if buf.len() < w * h {
+                        buf.resize(w * h, 0);
+                    }
+                    let buf = &mut buf[..w * h];
+                    let mv_l = lists[li].mv_l;
+                    let mv_c = lists[li].mv_c;
+                    if luma {
+                        crate::inter_pred::interp_luma_into16(
+                            rp,
+                            x_pb as i32 + (mv_l[0] >> 2),
+                            y_pb as i32 + (mv_l[1] >> 2),
+                            mv_l[0] & 3,
+                            mv_l[1] & 3,
+                            w,
+                            h,
+                            bit_depth,
+                            buf,
+                        );
+                    } else {
+                        crate::inter_pred::interp_chroma_into16(
+                            rp,
+                            x_pb as i32 / sw as i32 + (mv_c[0] >> 3),
+                            y_pb as i32 / sh as i32 + (mv_c[1] >> 3),
+                            mv_c[0] & 7,
+                            mv_c[1] & 7,
+                            w,
+                            h,
+                            bit_depth,
+                            buf,
+                        );
+                    }
+                }
+                write_mc_block16(
+                    pic,
+                    *plane,
+                    (x0, y0, w, h),
+                    (lists[0].pred_flag, lists[1].pred_flag),
+                    (&p0[..], &p1[..]),
+                    combine,
+                    bit_depth,
+                );
+            });
+            continue;
+        }
+        MC_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (p0, p1) = &mut *guard;
+            for (li, buf) in [&mut *p0, &mut *p1].into_iter().enumerate() {
+                let Some(rp) = refs[li].as_ref() else {
+                    continue;
+                };
+                if buf.len() < w * h {
+                    buf.resize(w * h, 0);
+                }
+                let buf = &mut buf[..w * h];
+                let mv_l = lists[li].mv_l;
+                let mv_c = lists[li].mv_c;
+                if luma {
+                    // §8.5.3.3.3.1 eqs 8-214..8-217.
+                    crate::inter_pred::interp_luma_into(
+                        rp,
+                        x_pb as i32 + (mv_l[0] >> 2),
+                        y_pb as i32 + (mv_l[1] >> 2),
+                        mv_l[0] & 3,
+                        mv_l[1] & 3,
+                        w,
+                        h,
+                        bit_depth,
+                        buf,
+                    );
+                } else {
+                    // Eqs 8-218..8-221.
+                    crate::inter_pred::interp_chroma_into(
+                        rp,
+                        x_pb as i32 / sw as i32 + (mv_c[0] >> 3),
+                        y_pb as i32 / sh as i32 + (mv_c[1] >> 3),
+                        mv_c[0] & 7,
+                        mv_c[1] & 7,
+                        w,
+                        h,
+                        bit_depth,
+                        buf,
+                    );
+                }
+            }
+            write_mc_block(
+                pic,
+                *plane,
+                (x0, y0, w, h),
+                (lists[0].pred_flag, lists[1].pred_flag),
+                (&p0[..], &p1[..]),
+                combine,
+                bit_depth,
+            );
+        });
+    }
+    Ok(())
+}
+
+/// The §8.5.3.3.4 combine (default, eqs 8-262..8-264, or explicit, eqs
+/// 8-265..8-277) of 16-bit intermediate arrays — which hold
+/// `predSample − MID_BIAS` — and `Clip1`, into the picture.
+#[allow(clippy::too_many_arguments)]
+fn write_mc_block16(
+    pic: &mut Picture,
+    plane: Plane,
+    (x0, y0, w, h): (usize, usize, usize, usize),
+    flags: (bool, bool),
+    (p0, p1): (&[i16], &[i16]),
+    combine: Combine,
+    bit_depth: u8,
+) {
+    let max_val = (1i32 << bit_depth) - 1;
+    let bias = crate::inter_pred::MID_BIAS;
+    let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
+    let (x0, y0) = (x0 - ox, y0 - oy);
+    let bi = flags.0 && flags.1;
+    let a_all = if flags.0 { p0 } else { p1 };
+    #[inline(always)]
+    fn row<F: Fn(i32, i32) -> i32>(d: &mut [u16], a: &[i16], b: &[i16], f: F) {
+        for ((d, &pa), &pb) in d.iter_mut().zip(a).zip(b) {
+            *d = f(i32::from(pa), i32::from(pb)) as u16;
+        }
+    }
+    let shift1 = core::cmp::max(2, 14 - i32::from(bit_depth));
+    if matches!(combine, Combine::Default) {
+        // The default combine in 16-bit lanes.
+        let k = (bias + (1i32 << (shift1 - 1))) as i16;
+        for y in 0..h {
+            let o = (y0 + y) * stride + x0;
+            let a = &a_all[y * w..(y + 1) * w];
+            let b = bi.then(|| &p1[y * w..(y + 1) * w]);
+            default_combine_row16(
+                &mut buf[o..o + w],
+                a,
+                b,
+                None,
+                k,
+                shift1 as u32,
+                max_val as i16,
+            );
+        }
+        return;
+    }
+    for y in 0..h {
+        let o = (y0 + y) * stride + x0;
+        let d = &mut buf[o..o + w];
+        let a = &a_all[y * w..(y + 1) * w];
+        let b = if bi { &p1[y * w..(y + 1) * w] } else { a };
+        match combine {
+            Combine::Default => unreachable!(),
+            Combine::Explicit(denom, w0, o0, w1, o1) => {
+                // 64-bit products, as the wide form.
+                let log2_wd = i64::from(denom) + i64::from(shift1);
+                let mv = i64::from(max_val);
+                let (w0, o0, w1, o1) = (i64::from(w0), i64::from(o0), i64::from(w1), i64::from(o1));
+                let bias = i64::from(bias);
+                if bi {
+                    let round = (o0 + o1 + 1) << log2_wd;
+                    row(d, a, b, |pa, pb| {
+                        (((i64::from(pa) + bias) * w0 + (i64::from(pb) + bias) * w1 + round)
+                            >> (log2_wd + 1))
+                            .clamp(0, mv) as i32
+                    });
+                } else {
+                    let (wx, ox_) = if flags.0 { (w0, o0) } else { (w1, o1) };
+                    let round = 1i64 << (log2_wd - 1);
+                    row(d, a, b, |pa, _| {
+                        ((((i64::from(pa) + bias) * wx + round) >> log2_wd) + ox_).clamp(0, mv)
+                            as i32
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One row of the §8.5.3.3.4.2 default combine (eqs 8-262..8-264) of
+/// 16-bit intermediate samples (`predSample − MID_BIAS`) and `Clip1`,
+/// entirely in 16-bit arithmetic. `k` is `MID_BIAS + ( 1 << ( shift1 − 1 ) )`,
+/// `max` the largest sample value (at most 12 bits).
+#[inline(always)]
+fn default_combine_row16(
+    d: &mut [u16],
+    a: &[i16],
+    b: Option<&[i16]>,
+    res: Option<&[i32]>,
+    k: i16,
+    shift1: u32,
+    max: i16,
+) {
+    #[inline(always)]
+    fn pred(x: i16, k: i16, shift1: u32, max: i16) -> i16 {
+        (x.saturating_add(k) >> shift1).clamp(0, max)
+    }
+    #[inline(always)]
+    fn half_sum(a: i16, b: i16) -> i16 {
+        ((i32::from(a) + i32::from(b)) >> 1) as i16
+    }
+    #[inline(always)]
+    fn add_res(p: i16, r: i32, max: i16) -> u16 {
+        (p + r.clamp(-i32::from(max), i32::from(max)) as i16).clamp(0, max) as u16
+    }
+    // `N` samples at once, one operation per pass over the lanes (each
+    // pass is one vector instruction).
+    #[inline(always)]
+    fn lanes<const N: usize>(
+        d: &mut [u16; N],
+        a: &[i16; N],
+        b: Option<&[i16; N]>,
+        r: Option<&[i32; N]>,
+        k: i16,
+        shift1: u32,
+        max: i16,
+    ) {
+        let mut x = *a;
+        if let Some(b) = b {
+            for (x, &b) in x.iter_mut().zip(b) {
+                *x = half_sum(*x, b);
+            }
+        }
+        for x in &mut x {
+            *x = x.saturating_add(k);
+        }
+        for x in &mut x {
+            *x >>= shift1;
+        }
+        for x in &mut x {
+            *x = (*x).clamp(0, max);
+        }
+        if let Some(r) = r {
+            let mut r16 = [0i16; N];
+            for (o, &r) in r16.iter_mut().zip(r) {
+                *o = r.clamp(-i32::from(max), i32::from(max)) as i16;
+            }
+            for (x, &r) in x.iter_mut().zip(&r16) {
+                *x += r;
+            }
+            for x in &mut x {
+                *x = (*x).clamp(0, max);
+            }
+        }
+        for (d, &x) in d.iter_mut().zip(&x) {
+            *d = x as u16;
+        }
+    }
+    let w = d.len();
+    let a = &a[..w];
+    let b = b.map(|b| &b[..w]);
+    let res = res.map(|r| &r[..w]);
+    if w >= 32 {
+        match (b, res) {
+            (None, None) => {
+                for (d, &a) in d.iter_mut().zip(a) {
+                    *d = pred(a, k, shift1, max) as u16;
+                }
+            }
+            (None, Some(r)) => {
+                for ((d, &a), &r) in d.iter_mut().zip(a).zip(r) {
+                    *d = add_res(pred(a, k, shift1, max), r, max);
+                }
+            }
+            (Some(b), None) => {
+                for ((d, &a), &b) in d.iter_mut().zip(a).zip(b) {
+                    *d = pred(half_sum(a, b), k, shift1, max) as u16;
+                }
+            }
+            (Some(b), Some(r)) => {
+                for (((d, &a), &b), &r) in d.iter_mut().zip(a).zip(b).zip(r) {
+                    *d = add_res(pred(half_sum(a, b), k, shift1, max), r, max);
+                }
+            }
+        }
+        return;
+    }
+    let mut x = 0;
+    while x + 8 <= w {
+        lanes::<8>(
+            (&mut d[x..x + 8]).try_into().expect("lanes"),
+            a[x..x + 8].try_into().expect("lanes"),
+            b.map(|b| b[x..x + 8].try_into().expect("lanes")),
+            res.map(|r| r[x..x + 8].try_into().expect("lanes")),
+            k,
+            shift1,
+            max,
+        );
+        x += 8;
+    }
+    if x + 4 <= w {
+        lanes::<4>(
+            (&mut d[x..x + 4]).try_into().expect("lanes"),
+            a[x..x + 4].try_into().expect("lanes"),
+            b.map(|b| b[x..x + 4].try_into().expect("lanes")),
+            res.map(|r| r[x..x + 4].try_into().expect("lanes")),
+            k,
+            shift1,
+            max,
+        );
+        x += 4;
+    }
+    while x < w {
+        let p = pred(b.map_or(a[x], |b| half_sum(a[x], b[x])), k, shift1, max);
+        d[x] = match res {
+            Some(r) => add_res(p, r[x], max),
+            None => p as u16,
+        };
+        x += 1;
+    }
+}
+
+/// Combine the intermediate arrays per §8.5.3.3.4 (default or
+/// explicit) and `Clip1` into the picture.
+#[allow(clippy::too_many_arguments)]
+fn write_mc_block(
+    pic: &mut Picture,
+    plane: Plane,
+    (x0, y0, w, h): (usize, usize, usize, usize),
+    flags: (bool, bool),
+    (p0, p1): (&[i32], &[i32]),
+    combine: Combine,
+    bit_depth: u8,
+) {
+    let max_val = (1i32 << bit_depth) - 1;
+    let (buf, stride, (ox, oy)) = pic.plane_mut_origin(plane);
+    #[inline(always)]
+    fn rows<F: Fn(i32, i32) -> i32>(
+        buf: &mut [u16],
+        stride: usize,
+        (x0, y0, w, h): (usize, usize, usize, usize),
+        (p0, p1): (&[i32], &[i32]),
+        f: F,
+    ) {
+        for y in 0..h {
+            let o = (y0 + y) * stride + x0;
+            let row = &mut buf[o..o + w];
+            let a = p0.get(y * w..(y + 1) * w).unwrap_or(&[]);
+            let b = p1.get(y * w..(y + 1) * w).unwrap_or(&[]);
+            let (a, b) = match (a.is_empty(), b.is_empty()) {
+                (true, _) => (b, b),
+                (_, true) => (a, a),
+                _ => (a, b),
+            };
+            for ((d, &pa), &pb) in row.iter_mut().zip(a).zip(b) {
+                *d = f(pa, pb) as u16;
+            }
+        }
+    }
+    let rect = (x0 - ox, y0 - oy, w, h);
+    let (p0, p1) = match flags {
+        (true, true) => (p0, p1),
+        (true, false) => (p0, &[][..]),
+        _ => (&[][..], p1),
+    };
+    match combine {
+        Combine::Default => {
+            let shift1 = core::cmp::max(2, 14 - i32::from(bit_depth));
+            let shift2 = core::cmp::max(3, 15 - i32::from(bit_depth));
+            let offset1 = 1i32 << (shift1 - 1);
+            let offset2 = 1i32 << (shift2 - 1);
+            if flags.0 && flags.1 {
+                rows(buf, stride, rect, (p0, p1), |a, b| {
+                    ((a + b + offset2) >> shift2).clamp(0, max_val)
+                });
+            } else {
+                rows(buf, stride, rect, (p0, p1), |a, _| {
+                    ((a + offset1) >> shift1).clamp(0, max_val)
+                });
+            }
+        }
+        Combine::Explicit(denom, w0, o0, w1, o1) => {
+            let shift1 = core::cmp::max(2, 14 - i64::from(bit_depth));
+            let log2_wd = i64::from(denom) + shift1;
+            let mv = i64::from(max_val);
+            let (w0, o0, w1, o1) = (i64::from(w0), i64::from(o0), i64::from(w1), i64::from(o1));
+            match flags {
+                (true, true) => {
+                    let round = (o0 + o1 + 1) << log2_wd;
+                    rows(buf, stride, rect, (p0, p1), |a, b| {
+                        ((i64::from(a) * w0 + i64::from(b) * w1 + round) >> (log2_wd + 1))
+                            .clamp(0, mv) as i32
+                    });
+                }
+                _ => {
+                    let (w, o) = if flags.0 { (w0, o0) } else { (w1, o1) };
+                    let round = 1i64 << (log2_wd - 1);
+                    rows(buf, stride, rect, (p0, p1), |a, _| {
+                        (((i64::from(a) * w + round) >> log2_wd) + o).clamp(0, mv) as i32
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// §8.6.7 — add the `w × h` row-major `residual` onto the samples of
@@ -1345,34 +1949,38 @@ fn add_chroma_residual_blocks(
     let mut next_block = 0usize;
     let halves = if params.chroma_array_type == 2 { 2 } else { 1 };
     for (v, &coded) in coded_halves.iter().enumerate().take(halves) {
-        let (mut res, n) = if coded {
+        let block = if coded {
             let Some(rb) = blocks.get(next_block) else {
                 break;
             };
             next_block += 1;
-            let n = rb.size();
-            (
-                inter_residual_block(params, rb, cidx, qp, transquant_bypass)?,
-                n,
-            )
+            Some(rb)
         } else if ccp.is_some() {
             // §8.5.4.3 step 5 applies to every chroma transform block
             // of the unit; a cbf-clear block starts from zeros.
-            (vec![0i32; n_tbs_c * n_tbs_c], n_tbs_c)
+            None
         } else {
             continue;
         };
-        if let Some(c) = ccp {
-            apply_cross_comp_pred(
-                &mut res,
-                c.luma_residual,
-                c.res_scale_val,
-                params.bit_depth_luma,
-                params.bit_depth_chroma,
-            );
-        }
-        let by = if v == 1 { yc + n } else { yc };
-        add_block(pic, cidx, (xc, by), n, &res);
+        let n = block.map_or(n_tbs_c, |rb| rb.size());
+        with_block_buf(n, |buf| -> Result<(), ReconError> {
+            let res = &mut buf[..(n * n).min(1024)];
+            if let Some(rb) = block {
+                inter_residual_block_into(params, rb, cidx, qp, transquant_bypass, res)?;
+            }
+            if let Some(c) = ccp {
+                apply_cross_comp_pred(
+                    res,
+                    c.luma_residual,
+                    c.res_scale_val,
+                    params.bit_depth_luma,
+                    params.bit_depth_chroma,
+                );
+            }
+            let by = if v == 1 { yc + n } else { yc };
+            add_block(pic, cidx, (xc, by), n, res);
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1387,11 +1995,12 @@ fn inter_residual_block(
     qp: u32,
     transquant_bypass: bool,
 ) -> Result<Vec<i32>, ReconError> {
-    let mut r = vec![0; rb.size() * rb.size()];
+    let mut r = vec![0i32; rb.size() * rb.size()];
     inter_residual_block_into(params, rb, cidx, qp, transquant_bypass, &mut r)?;
     Ok(r)
 }
 
+/// [`inter_residual_block`] into `r` (`nTbS²` samples).
 pub(crate) fn inter_residual_block_into(
     params: &ReconParams,
     rb: &crate::residual::ResidualBlock,
@@ -1418,7 +2027,7 @@ pub(crate) fn inter_residual_block_into(
     };
     let m = scaling_matrix(params, n_tbs, PredMode::Inter, cidx, rb.transform_skip);
     let extent = residual_support(rb);
-    crate::transform::residual_block_into(&rb.levels, m, bp, extent, r)?;
+    residual_block_into_with_extent(&rb.levels, m, bp, extent, r)?;
     // §8.5.4.2 step 3 / §8.5.4.3 step 4: when explicit_rdpcm_flag is 1,
     // the §8.6.5 directional residual modification is invoked with
     // mDir = explicit_rdpcm_dir_flag (0 horizontal, 1 vertical).
@@ -2797,7 +3406,17 @@ fn reconstruct_transform_unit(
         .is_some_and(|rb| rb.transform_skip);
     // (§7.3.8.11: explicit_rdpcm_flag is only signalled for MODE_INTER
     // blocks — an intra unit's residual never carries it.)
-    let luma_residual = reconstruct_intra_block(
+    // The luma residual stays on the stack for the chroma blocks'
+    // cross-component prediction.
+    let mut small = [0i32; 64];
+    let mut large: [i32; 1024];
+    let luma_buf: &mut [i32] = if n_tbs <= 8 {
+        &mut small
+    } else {
+        large = [0i32; 1024];
+        &mut large
+    };
+    let has_luma_residual = reconstruct_intra_block(
         pic,
         params,
         ctx,
@@ -2813,7 +3432,7 @@ fn reconstruct_transform_unit(
         transquant_bypass,
         luma_ts,
         None,
-        unit.cross_comp_pred_cb.is_some() || unit.cross_comp_pred_cr.is_some(),
+        luma_buf,
     )?;
 
     // Chroma blocks. For 4:2:0 / 4:2:2 the chroma transform block sits at
@@ -2836,7 +3455,7 @@ fn reconstruct_transform_unit(
         // §8.4.4.1 step 8 (4:4:4 only): the chroma residuals of this
         // transform unit are cross-component-predicted from its luma
         // residual, scaled by the §7.4.9.12 ResScaleVal per component.
-        let luma_res = luma_residual.as_deref();
+        let luma_res = has_luma_residual.then_some(&luma_buf[..n_tbs * n_tbs]);
         let ccp_cb = CcpInput::resolve(
             params.chroma_array_type,
             unit.cross_comp_pred_cb.as_ref(),
@@ -3075,24 +3694,26 @@ fn reconstruct_chroma_blocks(
         };
         let levels = block;
         let ts = block.is_some_and(|rb| rb.transform_skip);
-        reconstruct_intra_block(
-            pic,
-            params,
-            ctx,
-            plane,
-            cidx,
-            ip_component_of(cidx),
-            xc,
-            yc + v * n_tbs_c,
-            n_tbs_c,
-            intra_pred_mode_c,
-            levels,
-            qp,
-            transquant_bypass,
-            ts,
-            ccp,
-            false,
-        )?;
+        with_block_buf(n_tbs_c, |buf| {
+            reconstruct_intra_block(
+                pic,
+                params,
+                ctx,
+                plane,
+                cidx,
+                ip_component_of(cidx),
+                xc,
+                yc + v * n_tbs_c,
+                n_tbs_c,
+                intra_pred_mode_c,
+                levels,
+                qp,
+                transquant_bypass,
+                ts,
+                ccp,
+                buf,
+            )
+        })?;
     }
     Ok(())
 }
@@ -4384,6 +5005,81 @@ mod tests {
         for result in [portable, arch] {
             let error = result.expect_err("a 10-bit reference of an 8-bit picture");
             assert!(error.contains("reference picture"), "{error}");
+        }
+    }
+    /// The 16-bit default combine against eqs 8-262..8-264 evaluated in
+    /// wide arithmetic: every bit depth of the 16-bit path, both list
+    /// forms, with and without residual, over intermediate samples
+    /// across their whole range (extremes included) and residuals far
+    /// outside the sample range, at every row length up to 70.
+    #[test]
+    fn default_combine16_matches_the_wide_equations() {
+        let bias = crate::inter_pred::MID_BIAS;
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for bd in 8u8..=12 {
+            let max = (1i32 << bd) - 1;
+            let shift1 = 14 - i32::from(bd);
+            let offset1 = 1i32 << (shift1 - 1);
+            let (shift2, offset2) = (shift1 + 1, 1i32 << shift1);
+            let k = (bias + offset1) as i16;
+            // The intermediate range of [`crate::inter_pred::mid_fits_16`].
+            let (lo, hi) = (-16896i32, 33278i32);
+            for w in 1..=70usize {
+                let mid = |next: &mut dyn FnMut() -> u64| -> i16 {
+                    let v = match next() % 8 {
+                        0 => lo,
+                        1 => hi,
+                        2 => hi - (next() % 64) as i32,
+                        3 => lo + (next() % 64) as i32,
+                        _ => lo + (next() % (hi - lo + 1) as u64) as i32,
+                    };
+                    (v - bias) as i16
+                };
+                let a: Vec<i16> = (0..w).map(|_| mid(&mut next)).collect();
+                let b: Vec<i16> = (0..w).map(|_| mid(&mut next)).collect();
+                let r: Vec<i32> = (0..w)
+                    .map(|_| match next() % 6 {
+                        0 => i32::MAX,
+                        1 => i32::MIN,
+                        2 => (next() % 100_000) as i32 - 50_000,
+                        _ => (next() % (2 * max as u64 + 1)) as i32 - max,
+                    })
+                    .collect();
+                for bi in [false, true] {
+                    for with_res in [false, true] {
+                        let mut got = vec![0u16; w];
+                        default_combine_row16(
+                            &mut got,
+                            &a,
+                            bi.then_some(&b[..]),
+                            with_res.then_some(&r[..]),
+                            k,
+                            shift1 as u32,
+                            max as i16,
+                        );
+                        for x in 0..w {
+                            let (pa, pb) = (i32::from(a[x]) + bias, i32::from(b[x]) + bias);
+                            let p = if bi {
+                                ((pa + pb + offset2) >> shift2).clamp(0, max)
+                            } else {
+                                ((pa + offset1) >> shift1).clamp(0, max)
+                            };
+                            let want = if with_res {
+                                (i64::from(p) + i64::from(r[x])).clamp(0, i64::from(max)) as u16
+                            } else {
+                                p as u16
+                            };
+                            assert_eq!(got[x], want, "bd {bd} w {w} x {x} bi {bi} res {with_res}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

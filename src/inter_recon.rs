@@ -28,7 +28,7 @@ use crate::dpb::{DpbEntry, RefPicLists};
 use crate::inter_pred::{PuWeights, WpListWeights};
 use crate::motion::{MotionField, derive_chroma_mv};
 use crate::picture::{Picture, Plane, sub_wh_c};
-use crate::pu_mv::{InterCuDesc, PuMotion, PuMvContext, PuRect, resolve_cu_motion};
+use crate::pu_mv::{InterCuDesc, PuMotion, PuMvContext, PuRect};
 use crate::recon::{ReconError, ReconParams, ResolvedList, add_cu_residual, predict_inter_pu_into};
 use crate::slice_data::{CodingUnit, PredictionUnit};
 
@@ -175,7 +175,7 @@ impl<'a> RefListAccess<'a> {
 ///
 /// `motions` are the §8.5.3.2.1-resolved per-PU motions (same order as the
 /// CU's §7.3.8.6 prediction units), already written into the picture's
-/// motion field by [`resolve_cu_motion`]. `refs` resolves each list's
+/// motion field by [`crate::pu_mv::resolve_cu_motion`]. `refs` resolves each list's
 /// reference picture. Every PU's motion-compensated prediction is written
 /// first; the CU's §8.6.2 residual — none when it codes no transform tree
 /// (skip / `rqt_root_cbf == 0`) — is then added onto it, `qp_y` being the
@@ -406,7 +406,7 @@ where
 /// §8.5.3.2.1 — resolve one inter CU's per-PU motion and write it into
 /// `field`, then reconstruct its samples into `pic`.
 ///
-/// This composes [`resolve_cu_motion`] (the candidate derivation reading the
+/// This composes [`crate::pu_mv::resolve_cu_motion`] (the candidate derivation reading the
 /// in-progress `field`) with [`reconstruct_inter_cu`].
 /// `pus` are the parsed §7.3.8.6 prediction units; `ctx` carries the
 /// reference-picture resolvers + slice context; `available` is the §6.4.2
@@ -435,9 +435,13 @@ pub fn resolve_and_reconstruct_inter_cu(
         n_cb_s,
         part_mode: cu.part_mode.into(),
     };
-    let motions = resolve_cu_motion(field, desc, pus, ctx, available);
-    let rects =
-        crate::pu_mv::pu_partitions(cu.x0 as usize, cu.y0 as usize, n_cb_s, cu.part_mode.into());
+    let mut motions = [PuMotion::default(); 4];
+    let n_motions =
+        crate::pu_mv::resolve_cu_motion_into(field, desc, pus, ctx, available, &mut motions);
+    let motions = &motions[..n_motions];
+    let (rects, n_rects) =
+        crate::pu_mv::pu_rects(cu.x0 as usize, cu.y0 as usize, n_cb_s, cu.part_mode.into());
+    let rects = &rects[..n_rects];
 
     // §8.7.2.4 — mark the per-4×4 cells covered by a transform block with a
     // coded luma coefficient so the deblocking boundary-strength `cbf` test
@@ -447,7 +451,7 @@ pub fn resolve_and_reconstruct_inter_cu(
         mark_nonzero_luma(field, tree, cu.x0 as usize, cu.y0 as usize, cu.log2_cb_size);
     }
 
-    reconstruct_inter_cu(pic, params, cu, &rects, &motions, qp_y, refs, wp)
+    reconstruct_inter_cu(pic, params, cu, rects, motions, qp_y, refs, wp)
 }
 
 /// Walk an inter CU's transform tree and mark each leaf transform block that

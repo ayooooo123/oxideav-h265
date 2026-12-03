@@ -396,6 +396,12 @@ impl Picture {
         }
     }
 
+    /// The three planes as they are stored — shared with every other
+    /// handle of the picture (a DPB entry), never copied.
+    pub(crate) fn into_shared_planes(self) -> [Arc<Vec<u16>>; 3] {
+        [self.luma, self.cb, self.cr]
+    }
+
     /// Take the three planes out (row-major `u16`, `Y` / `Cb` / `Cr`;
     /// the chroma vectors are empty for monochrome). A plane still
     /// shared with another `Picture` is copied; a uniquely held one is
@@ -405,13 +411,6 @@ impl Picture {
     pub fn into_planes(self) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
         let take = |a: Arc<Vec<u16>>| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
         (take(self.luma), take(self.cb), take(self.cr))
-    }
-
-    /// The three sample buffers (`Y` / `Cb` / `Cr`) without copying: a
-    /// plane still shared with another `Picture` stays alive there, a
-    /// uniquely held one is freed when its buffer is dropped.
-    pub(crate) fn into_shared_planes(self) -> [Arc<Vec<u16>>; 3] {
-        [self.luma, self.cb, self.cr]
     }
 
     /// Whether the sample planes are shared with another `Picture`

@@ -1329,12 +1329,27 @@ pub fn residual_block(
     params: BlockParams,
 ) -> Result<Vec<i32>, TransformError> {
     let mut out = vec![0; params.n_tbs.saturating_mul(params.n_tbs).min(1024)];
-    residual_block_into(levels, scaling, params, None, &mut out)?;
+    residual_block_into_with_extent(levels, scaling, params, None, &mut out)?;
     Ok(out)
 }
 
+/// [`residual_block`] into a caller array: `r` receives the `nTbS²`
+/// residual samples (row-major by `y`; its previous contents are
+/// overwritten).
+///
+/// # Errors
+/// As [`residual_block`]; `r.len()` must be `nTbS²` as well.
+pub fn residual_block_into(
+    levels: &[i32],
+    scaling: Option<&ScalingFactorMatrix>,
+    params: BlockParams,
+    r: &mut [i32],
+) -> Result<(), TransformError> {
+    residual_block_into_with_extent(levels, scaling, params, None, r)
+}
+
 /// Caller-owned residual storage; `extent` encloses every nonzero coefficient.
-pub(crate) fn residual_block_into(
+pub(crate) fn residual_block_into_with_extent(
     levels: &[i32],
     scaling: Option<&ScalingFactorMatrix>,
     params: BlockParams,
@@ -1347,16 +1362,14 @@ pub(crate) fn residual_block_into(
         return Err(TransformError::InvalidBitDepth(params.bit_depth));
     }
     let count = n_tbs * n_tbs;
-    if levels.len() != count {
+    if levels.len() != count || r.len() != count {
         return Err(TransformError::LengthMismatch {
             expected: count,
-            got: levels.len(),
-        });
-    }
-    if r.len() != count {
-        return Err(TransformError::LengthMismatch {
-            expected: count,
-            got: r.len(),
+            got: if levels.len() != count {
+                levels.len()
+            } else {
+                r.len()
+            },
         });
     }
 
@@ -1369,16 +1382,12 @@ pub(crate) fn residual_block_into(
     // §8.6.2 cu_transquant_bypass_flag == 1 path (eq. 8-297 / array
     // copy): no scaling, no transform, no bdShift.
     if params.transquant_bypass {
-        r.fill(0);
-        for y in 0..n_tbs {
-            for x in 0..n_tbs {
-                let (sx, sy) = if rotate {
-                    (n_tbs - x - 1, n_tbs - y - 1)
-                } else {
-                    (x, y)
-                };
-                r[y * n_tbs + x] = levels[sy * n_tbs + sx];
+        if rotate {
+            for (d, &l) in r.iter_mut().zip(levels.iter().rev()) {
+                *d = l;
             }
+        } else {
+            r.copy_from_slice(levels);
         }
         return Ok(());
     }
