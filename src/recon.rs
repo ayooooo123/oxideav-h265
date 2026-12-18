@@ -623,37 +623,34 @@ fn with_block_buf<R>(n_tbs: usize, f: impl FnOnce(&mut [i32]) -> R) -> R {
     }
 }
 
-/// §8.6.2 + §8.6.5 — dequantize / inverse-transform one intra block's
-/// coded levels and apply the §8.4.4.1 implicit-RDPCM residual
-/// modification when its condition holds.
-#[allow(clippy::too_many_arguments)]
-fn intra_residual_array(
-    params: &ReconParams,
-    cidx: TfComponent,
-    n_tbs: usize,
-    pred_mode_intra: u8,
-    levels: &[i32],
-    qp: u32,
-    transquant_bypass: bool,
-    transform_skip: bool,
-) -> Result<Vec<i32>, ReconError> {
-    let mut r = vec![0i32; n_tbs * n_tbs];
-    intra_residual_into(
-        params,
-        cidx,
-        n_tbs,
-        pred_mode_intra,
-        levels,
-        qp,
-        transquant_bypass,
-        transform_skip,
-        None,
-        &mut r,
-    )?;
-    Ok(r)
+/// Runs `f` with zeroed residual arrays of the given lengths, carved
+/// from this thread's reusable buffer: the 4:4:4 §8.6.6 cross-component
+/// and §8.6.8 colour-transform paths hold several arrays of one
+/// transform unit at once. `f` must not call it again.
+fn with_residual_arrays<const N: usize, R>(
+    lens: [usize; N],
+    f: impl FnOnce([&mut [i32]; N]) -> R,
+) -> R {
+    thread_local! {
+        static RESIDUAL_ARRAYS: core::cell::RefCell<Vec<i32>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
+    RESIDUAL_ARRAYS.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.resize(lens.iter().sum(), 0);
+        let mut rest = buf.as_mut_slice();
+        f(lens.map(|n| {
+            let (array, tail) = core::mem::take(&mut rest).split_at_mut(n);
+            rest = tail;
+            array
+        }))
+    })
 }
 
-/// [`intra_residual_array`] into `r` (`nTbS²` samples).
+/// §8.6.2 + §8.6.5 — dequantize / inverse-transform one intra block's
+/// coded levels into `r` (`nTbS²` samples) and apply the §8.4.4.1
+/// implicit-RDPCM residual modification when its condition holds.
 #[allow(clippy::too_many_arguments)]
 fn intra_residual_into(
     params: &ReconParams,
@@ -1712,64 +1709,75 @@ impl ResidualWalk<'_> {
                 // then the §8.6.8.2 inverse colour transform, before the
                 // arrays are added onto the prediction.
                 if unit.tu_residual_act_flag == 1 && params.chroma_array_type == 3 {
-                    let mut r_y = match &unit.residual_luma {
-                        Some(rb) => inter_residual_block(
-                            params,
-                            rb,
-                            TfComponent::Luma,
-                            luma_qp_act(params, qp_y),
-                            transquant_bypass,
-                        )?,
-                        None => vec![0i32; n_tbs * n_tbs],
+                    // A cbf-clear component still takes part as a zero
+                    // array of `nTbS²` samples; a coded one is its
+                    // block's size.
+                    let luma = unit.residual_luma.as_ref();
+                    let coded_cb = unit.residual_cb.first().filter(|_| unit.cbf_cb_halves[0]);
+                    let coded_cr = unit.residual_cr.first().filter(|_| unit.cbf_cr_halves[0]);
+                    let len = |rb: Option<&crate::residual::ResidualBlock>| {
+                        rb.map_or(n_tbs * n_tbs, |rb| rb.size() * rb.size())
                     };
-                    let chroma_res = |blocks: &[crate::residual::ResidualBlock],
-                                      coded: bool,
-                                      cidx: TfComponent|
-                     -> Result<Vec<i32>, ReconError> {
-                        match blocks.first() {
-                            Some(rb) if coded => inter_residual_block(
-                                params,
-                                rb,
-                                cidx,
-                                chroma_qp_act(params, qp_y, cidx, true),
-                                transquant_bypass,
-                            ),
-                            _ => Ok(vec![0i32; n_tbs * n_tbs]),
-                        }
-                    };
-                    let mut r_cb =
-                        chroma_res(&unit.residual_cb, unit.cbf_cb_halves[0], TfComponent::Cb)?;
-                    let mut r_cr =
-                        chroma_res(&unit.residual_cr, unit.cbf_cr_halves[0], TfComponent::Cr)?;
-                    for (r, ccp) in [
-                        (&mut r_cb, unit.cross_comp_pred_cb.as_ref()),
-                        (&mut r_cr, unit.cross_comp_pred_cr.as_ref()),
-                    ] {
-                        if let Some(c) =
-                            CcpInput::resolve(params.chroma_array_type, ccp, Some(&r_y))
-                        {
-                            apply_cross_comp_pred(
-                                r,
-                                c.luma_residual,
-                                c.res_scale_val,
+                    let lens = [len(luma), len(coded_cb), len(coded_cr)];
+                    return with_residual_arrays(
+                        lens,
+                        |[r_y, r_cb, r_cr]| -> Result<(), ReconError> {
+                            if let Some(rb) = luma {
+                                inter_residual_block_into(
+                                    params,
+                                    rb,
+                                    TfComponent::Luma,
+                                    luma_qp_act(params, qp_y),
+                                    transquant_bypass,
+                                    r_y,
+                                )?;
+                            }
+                            for (r, rb, cidx) in [
+                                (&mut *r_cb, coded_cb, TfComponent::Cb),
+                                (&mut *r_cr, coded_cr, TfComponent::Cr),
+                            ] {
+                                if let Some(rb) = rb {
+                                    inter_residual_block_into(
+                                        params,
+                                        rb,
+                                        cidx,
+                                        chroma_qp_act(params, qp_y, cidx, true),
+                                        transquant_bypass,
+                                        r,
+                                    )?;
+                                }
+                            }
+                            for (r, ccp) in [
+                                (&mut *r_cb, unit.cross_comp_pred_cb.as_ref()),
+                                (&mut *r_cr, unit.cross_comp_pred_cr.as_ref()),
+                            ] {
+                                if let Some(c) =
+                                    CcpInput::resolve(params.chroma_array_type, ccp, Some(&*r_y))
+                                {
+                                    apply_cross_comp_pred(
+                                        r,
+                                        c.luma_residual,
+                                        c.res_scale_val,
+                                        params.bit_depth_luma,
+                                        params.bit_depth_chroma,
+                                    );
+                                }
+                            }
+                            crate::transform::act_inverse(
+                                r_y,
+                                r_cb,
+                                r_cr,
                                 params.bit_depth_luma,
                                 params.bit_depth_chroma,
+                                params.extended_precision,
+                                transquant_bypass,
                             );
-                        }
-                    }
-                    crate::transform::act_inverse(
-                        &mut r_y,
-                        &mut r_cb,
-                        &mut r_cr,
-                        params.bit_depth_luma,
-                        params.bit_depth_chroma,
-                        params.extended_precision,
-                        transquant_bypass,
+                            add_block(pic, TfComponent::Luma, (x0, y0), n_tbs, r_y);
+                            add_block(pic, TfComponent::Cb, (x0, y0), n_tbs, r_cb);
+                            add_block(pic, TfComponent::Cr, (x0, y0), n_tbs, r_cr);
+                            Ok(())
+                        },
                     );
-                    add_block(pic, TfComponent::Luma, (x0, y0), n_tbs, &r_y);
-                    add_block(pic, TfComponent::Cb, (x0, y0), n_tbs, &r_cb);
-                    add_block(pic, TfComponent::Cr, (x0, y0), n_tbs, &r_cr);
-                    return Ok(());
                 }
                 if unit.cross_comp_pred_cb.is_none() && unit.cross_comp_pred_cr.is_none() {
                     std::thread_local! {
@@ -1839,78 +1847,82 @@ impl ResidualWalk<'_> {
                 // Luma residual (§8.6.2 with the MODE_INTER path). The
                 // array is kept for the §8.5.4.3 step-5 cross-component
                 // prediction of this unit's chroma blocks (4:4:4).
-                let luma_res: Option<Vec<i32>> = match &unit.residual_luma {
-                    Some(rb) => {
-                        let qp = luma_qp(params, qp_y);
-                        let res = inter_residual_block(
-                            params,
-                            rb,
-                            TfComponent::Luma,
-                            qp,
-                            transquant_bypass,
-                        )?;
-                        add_block(pic, TfComponent::Luma, (x0, y0), n_tbs, &res);
-                        Some(res)
-                    }
-                    None => None,
-                };
-                // Chroma residuals, positioned at the chroma-subsampled
-                // coordinates of this luma node. §7.3.8.10 deferred chroma:
-                // a 4×4 luma leaf (ChromaArrayType != 3) carries no chroma
-                // of its own — the blkIdx == 3 child holds the PARENT
-                // node's chroma blocks, positioned at ( xBase, yBase ), the
-                // 8×8 parent's top-left (x0 / y0 with the low 3 bits
-                // cleared).
-                if params.chroma_array_type != 0 {
-                    let (x_base, y_base) = if log2_trafo_size == 2 && params.chroma_array_type != 3
-                    {
-                        (x0 & !7, y0 & !7)
-                    } else {
-                        (x0, y0)
+                let luma = unit.residual_luma.as_ref();
+                let luma_len = luma.map_or(0, |rb| rb.size() * rb.size());
+                with_residual_arrays([luma_len], |[luma_buf]| -> Result<(), ReconError> {
+                    let luma_res = match luma {
+                        Some(rb) => {
+                            let qp = luma_qp(params, qp_y);
+                            inter_residual_block_into(
+                                params,
+                                rb,
+                                TfComponent::Luma,
+                                qp,
+                                transquant_bypass,
+                                luma_buf,
+                            )?;
+                            add_block(pic, TfComponent::Luma, (x0, y0), n_tbs, luma_buf);
+                            Some(&*luma_buf)
+                        }
+                        None => None,
                     };
-                    let (sw, sh) = sub_wh_c(params.chroma_array_type);
-                    let (xc, yc) = (x_base / sw, y_base / sh);
-                    let luma_res = luma_res.as_deref();
-                    let ccp_cb = CcpInput::resolve(
-                        params.chroma_array_type,
-                        unit.cross_comp_pred_cb.as_ref(),
-                        luma_res,
-                    );
-                    let ccp_cr = CcpInput::resolve(
-                        params.chroma_array_type,
-                        unit.cross_comp_pred_cr.as_ref(),
-                        luma_res,
-                    );
-                    for (cidx, blocks, halves, ccp) in [
-                        (
-                            TfComponent::Cb,
-                            &unit.residual_cb,
-                            unit.cbf_cb_halves,
-                            ccp_cb,
-                        ),
-                        (
-                            TfComponent::Cr,
-                            &unit.residual_cr,
-                            unit.cbf_cr_halves,
-                            ccp_cr,
-                        ),
-                    ] {
-                        add_chroma_residual_blocks(
-                            params,
-                            blocks,
-                            halves,
-                            cidx,
-                            chroma_qp(params, qp_y, cidx),
-                            transquant_bypass,
-                            xc,
-                            yc,
-                            n_tbs,
-                            ccp,
-                            pic,
-                        )?;
+                    // Chroma residuals, positioned at the chroma-subsampled
+                    // coordinates of this luma node. §7.3.8.10 deferred
+                    // chroma: a 4×4 luma leaf (ChromaArrayType != 3)
+                    // carries no chroma of its own — the blkIdx == 3 child
+                    // holds the PARENT node's chroma blocks, positioned at
+                    // ( xBase, yBase ), the 8×8 parent's top-left (x0 / y0
+                    // with the low 3 bits cleared).
+                    if params.chroma_array_type != 0 {
+                        let (x_base, y_base) =
+                            if log2_trafo_size == 2 && params.chroma_array_type != 3 {
+                                (x0 & !7, y0 & !7)
+                            } else {
+                                (x0, y0)
+                            };
+                        let (sw, sh) = sub_wh_c(params.chroma_array_type);
+                        let (xc, yc) = (x_base / sw, y_base / sh);
+                        let ccp_cb = CcpInput::resolve(
+                            params.chroma_array_type,
+                            unit.cross_comp_pred_cb.as_ref(),
+                            luma_res,
+                        );
+                        let ccp_cr = CcpInput::resolve(
+                            params.chroma_array_type,
+                            unit.cross_comp_pred_cr.as_ref(),
+                            luma_res,
+                        );
+                        for (cidx, blocks, halves, ccp) in [
+                            (
+                                TfComponent::Cb,
+                                &unit.residual_cb,
+                                unit.cbf_cb_halves,
+                                ccp_cb,
+                            ),
+                            (
+                                TfComponent::Cr,
+                                &unit.residual_cr,
+                                unit.cbf_cr_halves,
+                                ccp_cr,
+                            ),
+                        ] {
+                            add_chroma_residual_blocks(
+                                params,
+                                blocks,
+                                halves,
+                                cidx,
+                                chroma_qp(params, qp_y, cidx),
+                                transquant_bypass,
+                                xc,
+                                yc,
+                                n_tbs,
+                                ccp,
+                                pic,
+                            )?;
+                        }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             }
         }
     }
@@ -1985,9 +1997,8 @@ fn add_chroma_residual_blocks(
     Ok(())
 }
 
-/// §8.6.2 — dequantize + inverse-transform one residual block in the
-/// `MODE_INTER` path (the §8.6.4 `trType` selection always picks DCT-II for
-/// inter, vs. the §8.6.4.1 DST-VII gate that only fires for 4×4 luma intra).
+/// [`inter_residual_block_into`] into a fresh array.
+#[cfg(test)]
 fn inter_residual_block(
     params: &ReconParams,
     rb: &crate::residual::ResidualBlock,
@@ -2000,7 +2011,10 @@ fn inter_residual_block(
     Ok(r)
 }
 
-/// [`inter_residual_block`] into `r` (`nTbS²` samples).
+/// §8.6.2 — dequantize + inverse-transform one residual block in the
+/// `MODE_INTER` path into `r` (`nTbS²` samples; the §8.6.4 `trType`
+/// selection always picks DCT-II for inter, vs. the §8.6.4.1 DST-VII gate
+/// that only fires for 4×4 luma intra).
 pub(crate) fn inter_residual_block_into(
     params: &ReconParams,
     rb: &crate::residual::ResidualBlock,
@@ -3528,133 +3542,103 @@ fn reconstruct_act_transform_unit(
 
     // The §8.6.8.2 transform mixes the components, so a cbf-clear
     // component still needs a materialized (zero) residual array.
-    let mut r_y = match &unit.residual_luma {
-        Some(rb) => intra_residual_array(
-            params,
-            TfComponent::Luma,
-            n_tbs,
-            intra_pred_mode_y,
-            &rb.levels,
-            qp_l,
-            transquant_bypass,
-            rb.transform_skip,
-        )?,
-        None => vec![0i32; n_tbs * n_tbs],
-    };
-    let chroma_res = |blocks: &[crate::residual::ResidualBlock],
-                      coded: bool,
-                      cidx: TfComponent,
-                      qp: u32|
-     -> Result<Vec<i32>, ReconError> {
-        match blocks.first() {
-            Some(rb) if coded => intra_residual_array(
-                params,
-                cidx,
-                n_tbs,
+    let n = n_tbs * n_tbs;
+    with_residual_arrays([n; 3], |[r_y, r_cb, r_cr]| -> Result<(), ReconError> {
+        let coded = [
+            (&mut *r_y, unit.residual_luma.as_ref(), TfComponent::Luma, intra_pred_mode_y, qp_l),
+            (
+                &mut *r_cb,
+                unit.residual_cb.first().filter(|_| unit.cbf_cb_halves[0]),
+                TfComponent::Cb,
                 intra_pred_mode_c,
-                &rb.levels,
-                qp,
-                transquant_bypass,
-                rb.transform_skip,
+                qp_cb,
             ),
-            _ => Ok(vec![0i32; n_tbs * n_tbs]),
+            (
+                &mut *r_cr,
+                unit.residual_cr.first().filter(|_| unit.cbf_cr_halves[0]),
+                TfComponent::Cr,
+                intra_pred_mode_c,
+                qp_cr,
+            ),
+        ];
+        for (r, rb, cidx, mode, qp) in coded {
+            if let Some(rb) = rb {
+                intra_residual_into(
+                    params,
+                    cidx,
+                    n_tbs,
+                    mode,
+                    &rb.levels,
+                    qp,
+                    transquant_bypass,
+                    rb.transform_skip,
+                    None,
+                    r,
+                )?;
+            }
         }
-    };
-    let mut r_cb = chroma_res(
-        &unit.residual_cb,
-        unit.cbf_cb_halves[0],
-        TfComponent::Cb,
-        qp_cb,
-    )?;
-    let mut r_cr = chroma_res(
-        &unit.residual_cr,
-        unit.cbf_cr_halves[0],
-        TfComponent::Cr,
-        qp_cr,
-    )?;
 
-    // §8.4.4.1 step 8 — cross-component prediction precedes the
-    // colour transform (the §8.4.1 step-2 ordering).
-    if let Some(c) = CcpInput::resolve(
-        params.chroma_array_type,
-        unit.cross_comp_pred_cb.as_ref(),
-        Some(&r_y),
-    ) {
-        apply_cross_comp_pred(
-            &mut r_cb,
-            c.luma_residual,
-            c.res_scale_val,
+        // §8.4.4.1 step 8 — cross-component prediction precedes the
+        // colour transform (the §8.4.1 step-2 ordering).
+        for (r, ccp) in [
+            (&mut *r_cb, unit.cross_comp_pred_cb.as_ref()),
+            (&mut *r_cr, unit.cross_comp_pred_cr.as_ref()),
+        ] {
+            if let Some(c) = CcpInput::resolve(params.chroma_array_type, ccp, Some(&*r_y)) {
+                apply_cross_comp_pred(
+                    r,
+                    c.luma_residual,
+                    c.res_scale_val,
+                    params.bit_depth_luma,
+                    params.bit_depth_chroma,
+                );
+            }
+        }
+
+        // §8.6.8.2 — the inverse adaptive colour transformation.
+        crate::transform::act_inverse(
+            r_y,
+            r_cb,
+            r_cr,
             params.bit_depth_luma,
             params.bit_depth_chroma,
+            params.extended_precision,
+            transquant_bypass,
         );
-    }
-    if let Some(c) = CcpInput::resolve(
-        params.chroma_array_type,
-        unit.cross_comp_pred_cr.as_ref(),
-        Some(&r_y),
-    ) {
-        apply_cross_comp_pred(
-            &mut r_cr,
-            c.luma_residual,
-            c.res_scale_val,
-            params.bit_depth_luma,
-            params.bit_depth_chroma,
-        );
-    }
 
-    // §8.6.8.2 — the inverse adaptive colour transformation.
-    crate::transform::act_inverse(
-        &mut r_y,
-        &mut r_cb,
-        &mut r_cr,
-        params.bit_depth_luma,
-        params.bit_depth_chroma,
-        params.extended_precision,
-        transquant_bypass,
-    );
-
-    // Per-component §8.4.4.2.1 prediction + §8.6.7 construction
-    // (4:4:4 — the chroma blocks are co-located and equal-sized).
-    predict_add_store(
-        pic,
-        params,
-        ctx,
-        Plane::Luma,
-        IpComponent::Luma,
-        x0,
-        y0,
-        n_tbs,
-        intra_pred_mode_y,
-        transquant_bypass,
-        Some(&r_y),
-    )?;
-    predict_add_store(
-        pic,
-        params,
-        ctx,
-        Plane::Cb,
-        ip_component_of(TfComponent::Cb),
-        x0,
-        y0,
-        n_tbs,
-        intra_pred_mode_c,
-        transquant_bypass,
-        Some(&r_cb),
-    )?;
-    predict_add_store(
-        pic,
-        params,
-        ctx,
-        Plane::Cr,
-        ip_component_of(TfComponent::Cr),
-        x0,
-        y0,
-        n_tbs,
-        intra_pred_mode_c,
-        transquant_bypass,
-        Some(&r_cr),
-    )?;
-    Ok(())
+        // Per-component §8.4.4.2.1 prediction + §8.6.7 construction
+        // (4:4:4 — the chroma blocks are co-located and equal-sized).
+        for (plane, component, mode, r) in [
+            (Plane::Luma, IpComponent::Luma, intra_pred_mode_y, &*r_y),
+            (
+                Plane::Cb,
+                ip_component_of(TfComponent::Cb),
+                intra_pred_mode_c,
+                &*r_cb,
+            ),
+            (
+                Plane::Cr,
+                ip_component_of(TfComponent::Cr),
+                intra_pred_mode_c,
+                &*r_cr,
+            ),
+        ] {
+            predict_add_store(
+                pic,
+                params,
+                ctx,
+                plane,
+                component,
+                x0,
+                y0,
+                n_tbs,
+                mode,
+                transquant_bypass,
+                Some(r),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
