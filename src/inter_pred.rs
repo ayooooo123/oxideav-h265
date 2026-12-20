@@ -1821,12 +1821,8 @@ fn h_row_mid<const TAPS: usize, const W: usize>(
 /// One vertical filter row over fixed-width rows of 8-bit samples,
 /// summed in 16 bits, less `sub`.
 ///
-/// Two spellings of the same sums: a long row is one loop over the
-/// samples with the taps written out (a loop the compiler turns into
-/// a multiply-accumulate per tap over whole vectors); a short row is
-/// too short a loop for that and accumulates tap by tap into an
-/// eight-sample array instead. Which rows count as long was measured
-/// per filter length.
+/// Keep the independent columns as the only loop. Each group of four
+/// taps is fixed by the chroma (4) or luma (8) interpolation table.
 #[inline(always)]
 fn v_row_narrow<const TAPS: usize, const W: usize>(
     rows: &[&[u16; W]; TAPS],
@@ -1834,45 +1830,20 @@ fn v_row_narrow<const TAPS: usize, const W: usize>(
     sub: i16,
     out: &mut [i16; W],
 ) {
-    if W >= 32 || (W == 16 && TAPS == 8) {
-        for (i, d) in out.iter_mut().enumerate() {
-            let mut acc = 0i16;
-            for (r, &kt) in rows.iter().zip(k) {
-                acc = acc.wrapping_add(kt.wrapping_mul(r[i] as i16));
-            }
-            *d = acc.wrapping_sub(sub);
+    use core::num::Wrapping;
+    const { assert!(TAPS == 4 || TAPS == 8) };
+    for (i, d) in out.iter_mut().enumerate() {
+        let tap = |t: usize| Wrapping(k[t]) * Wrapping(rows[t][i] as i16);
+        let mut acc = tap(0) + tap(1) + tap(2) + tap(3);
+        if TAPS == 8 {
+            acc += tap(4) + tap(5) + tap(6) + tap(7);
         }
-    } else {
-        // Eight samples at a time (a four-sample row is its own
-        // remainder).
-        let (blocks, tail) = out.as_chunks_mut::<8>();
-        for (b, o) in blocks.iter_mut().enumerate() {
-            let mut acc = [0i16; 8];
-            for (r, &kt) in rows.iter().zip(k) {
-                let s: &[u16; 8] = r[b * 8..b * 8 + 8].try_into().expect("lanes");
-                for (a, &v) in acc.iter_mut().zip(s) {
-                    *a = a.wrapping_add(kt.wrapping_mul(v as i16));
-                }
-            }
-            for (d, &a) in o.iter_mut().zip(&acc) {
-                *d = a.wrapping_sub(sub);
-            }
-        }
-        let x0 = W - tail.len();
-        let mut acc = [0i16; 4];
-        for (r, &kt) in rows.iter().zip(k) {
-            for (a, &v) in acc.iter_mut().zip(&r[x0..]) {
-                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
-            }
-        }
-        for (d, &a) in tail.iter_mut().zip(&acc) {
-            *d = a.wrapping_sub(sub);
-        }
+        *d = acc.0.wrapping_sub(sub);
     }
 }
 
-/// One vertical filter row over fixed-width rows with a 32-bit sum,
-/// `>> shift`, less `sub` (the two spellings of [`v_row_narrow`]).
+/// As [`v_row_narrow`], but widen before multiplication and shift
+/// the complete sum before subtracting the bias.
 #[inline(always)]
 fn v_row_mid<const TAPS: usize, const W: usize, T: Lane16>(
     rows: &[&[T; W]; TAPS],
@@ -1881,38 +1852,14 @@ fn v_row_mid<const TAPS: usize, const W: usize, T: Lane16>(
     sub: i32,
     out: &mut [i16; W],
 ) {
-    if W >= 32 || (W == 16 && TAPS == 8) {
-        for (i, d) in out.iter_mut().enumerate() {
-            let mut acc = 0i32;
-            for (r, &kt) in rows.iter().zip(k) {
-                acc += i32::from(kt) * i32::from(r[i].s16());
-            }
-            *d = ((acc >> shift) - sub) as i16;
+    const { assert!(TAPS == 4 || TAPS == 8) };
+    for (i, d) in out.iter_mut().enumerate() {
+        let tap = |t: usize| i32::from(k[t]) * i32::from(rows[t][i].s16());
+        let mut acc = tap(0) + tap(1) + tap(2) + tap(3);
+        if TAPS == 8 {
+            acc += tap(4) + tap(5) + tap(6) + tap(7);
         }
-    } else {
-        let (blocks, tail) = out.as_chunks_mut::<8>();
-        for (b, o) in blocks.iter_mut().enumerate() {
-            let mut acc = [0i32; 8];
-            for (r, &kt) in rows.iter().zip(k) {
-                let s: &[T; 8] = r[b * 8..b * 8 + 8].try_into().expect("lanes");
-                for (a, &v) in acc.iter_mut().zip(s) {
-                    *a += i32::from(kt) * i32::from(v.s16());
-                }
-            }
-            for (d, &a) in o.iter_mut().zip(&acc) {
-                *d = ((a >> shift) - sub) as i16;
-            }
-        }
-        let x0 = W - tail.len();
-        let mut acc = [0i32; 4];
-        for (r, &kt) in rows.iter().zip(k) {
-            for (a, &v) in acc.iter_mut().zip(&r[x0..]) {
-                *a += i32::from(kt) * i32::from(v.s16());
-            }
-        }
-        for (d, &a) in tail.iter_mut().zip(&acc) {
-            *d = ((a >> shift) - sub) as i16;
-        }
+        *d = ((acc >> shift) - sub) as i16;
     }
 }
 
