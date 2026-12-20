@@ -1563,8 +1563,8 @@ pub(crate) fn interp_luma_into16(
         plane,
         x_int,
         y_int,
-        &LUMA_FILTER[x_frac as usize].map(i32::from),
-        &LUMA_FILTER[y_frac as usize].map(i32::from),
+        &LUMA_FILTER[x_frac as usize],
+        &LUMA_FILTER[y_frac as usize],
         (x_frac == 0, y_frac == 0),
         n_pb_w,
         n_pb_h,
@@ -1591,8 +1591,8 @@ pub(crate) fn interp_chroma_into16(
         plane,
         x_int,
         y_int,
-        &CHROMA_FILTER[x_frac as usize].map(i32::from),
-        &CHROMA_FILTER[y_frac as usize].map(i32::from),
+        &CHROMA_FILTER[x_frac as usize],
+        &CHROMA_FILTER[y_frac as usize],
         (x_frac == 0, y_frac == 0),
         block_w,
         block_h,
@@ -1611,8 +1611,8 @@ fn interp_block16<const TAPS: usize>(
     plane: &RefPlane<'_>,
     x_int: i32,
     y_int: i32,
-    hk: &[i32; TAPS],
-    vk: &[i32; TAPS],
+    hk16: &[i16; TAPS],
+    vk16: &[i16; TAPS],
     (fx0, fy0): (bool, bool),
     w: usize,
     h: usize,
@@ -1623,13 +1623,13 @@ fn interp_block16<const TAPS: usize>(
     let shift1 = interp_shift1(bit_depth);
     let shift3 = interp_shift3(bit_depth);
     let narrow = bit_depth == 8;
-    let hk16: [i16; TAPS] = core::array::from_fn(|t| hk[t] as i16);
-    let vk16: [i16; TAPS] = core::array::from_fn(|t| vk[t] as i16);
-    let half = TAPS / 2 - 1;
-    let ww = w + TAPS - 1;
-    let wh = h + TAPS - 1;
-    let x0 = x_int - half as i32;
-    let y0 = y_int - half as i32;
+    // A whole-sample axis needs no filter margin. In particular, don't
+    // wait for the next reference band just to discard its extra rows.
+    let half = (TAPS / 2 - 1) as i32;
+    let ww = if fx0 { w } else { w + TAPS - 1 };
+    let wh = if fy0 { h } else { h + TAPS - 1 };
+    let x0 = if fx0 { x_int } else { x_int - half };
+    let y0 = if fy0 { y_int } else { y_int - half };
     INTERP_SCRATCH16.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let InterpScratch16 { window, rows } = &mut *scratch;
@@ -1663,10 +1663,8 @@ fn interp_block16<const TAPS: usize>(
         };
         let out = &mut out[..w * h];
         let taps = Taps16 {
-            hk,
-            vk,
-            hk16: &hk16,
-            vk16: &vk16,
+            hk16,
+            vk16,
             shift1,
             shift3,
             narrow,
@@ -1688,8 +1686,6 @@ fn interp_block16<const TAPS: usize>(
 
 /// The filters and shifts of one [`interp_block16`] call.
 struct Taps16<'a, const TAPS: usize> {
-    hk: &'a [i32; TAPS],
-    vk: &'a [i32; TAPS],
     hk16: &'a [i16; TAPS],
     vk16: &'a [i16; TAPS],
     shift1: i32,
@@ -1720,20 +1716,18 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
     rows: &mut Vec<i16>,
     out: &mut [i16],
 ) {
-    let half = TAPS / 2 - 1;
     let bias = MID_BIAS as i16;
     let (out, _) = out.as_chunks_mut::<W>();
     let h = out.len();
-    // Row `j` of the window, from column `x`, `n` samples.
-    let win = |j: usize, x: usize, n: usize| -> &[u16] {
-        let s = base + j * stride + x;
+    let win = |j: usize, n: usize| -> &[u16] {
+        let s = base + j * stride;
         &src[s..s + n]
     };
     match (fx0, fy0) {
         (true, true) => {
             let shift3 = taps.shift3;
             for (y, o) in out.iter_mut().enumerate() {
-                let s: &[u16; W] = win(y + half, half, W).try_into().expect("row");
+                let s: &[u16; W] = win(y, W).try_into().expect("row");
                 for (d, &v) in o.iter_mut().zip(s) {
                     *d = ((v << shift3) as i16).wrapping_sub(bias);
                 }
@@ -1742,12 +1736,12 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
         (false, true) => {
             if taps.narrow {
                 for (y, o) in out.iter_mut().enumerate() {
-                    h_row_narrow::<TAPS, W>(win(y + half, 0, W + TAPS - 1), taps.hk16, bias, o);
+                    h_row_narrow::<TAPS, W>(win(y, W + TAPS - 1), taps.hk16, bias, o);
                 }
             } else {
                 for (y, o) in out.iter_mut().enumerate() {
                     h_row_mid::<TAPS, W>(
-                        win(y + half, 0, W + TAPS - 1),
+                        win(y, W + TAPS - 1),
                         taps.hk16,
                         taps.shift1,
                         bias,
@@ -1759,7 +1753,7 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
         (true, false) => {
             for (y, o) in out.iter_mut().enumerate() {
                 let r: [&[u16; W]; TAPS] =
-                    core::array::from_fn(|t| win(y + t, half, W).try_into().expect("row"));
+                    core::array::from_fn(|t| win(y + t, W).try_into().expect("row"));
                 if taps.narrow {
                     v_row_narrow::<TAPS, W>(&r, taps.vk16, bias, o);
                 } else {
@@ -1773,11 +1767,11 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
             let (mid, _) = rows[..W * wh].as_chunks_mut::<W>();
             if taps.narrow {
                 for (j, r) in mid.iter_mut().enumerate() {
-                    h_row_narrow::<TAPS, W>(win(j, 0, W + TAPS - 1), taps.hk16, 0, r);
+                    h_row_narrow::<TAPS, W>(win(j, W + TAPS - 1), taps.hk16, 0, r);
                 }
             } else {
                 for (j, r) in mid.iter_mut().enumerate() {
-                    h_row_mid::<TAPS, W>(win(j, 0, W + TAPS - 1), taps.hk16, taps.shift1, 0, r);
+                    h_row_mid::<TAPS, W>(win(j, W + TAPS - 1), taps.hk16, taps.shift1, 0, r);
                 }
             }
             for (y, o) in out.iter_mut().enumerate() {
@@ -1898,12 +1892,10 @@ fn filter16_any<const TAPS: usize>(
     rows: &mut Vec<i16>,
     out: &mut [i16],
 ) {
-    let half = TAPS / 2 - 1;
     let ww = w + TAPS - 1;
     let h = out.len() / w;
     let wh = h + TAPS - 1;
-    let (hk, vk, shift1, shift3, narrow) =
-        (taps.hk, taps.vk, taps.shift1, taps.shift3, taps.narrow);
+    let (shift1, shift3, narrow) = (taps.shift1, taps.shift3, taps.narrow);
     let (hk16, vk16) = (taps.hk16, taps.vk16);
     let bias = MID_BIAS as i16;
     // One horizontal row at the picture's depth, less `sub`.
@@ -1911,13 +1903,13 @@ fn filter16_any<const TAPS: usize>(
         if narrow {
             hpass_narrow::<TAPS>(&src[s..s + ww], hk16, sub, o);
         } else {
-            hpass_mid::<TAPS>(&src[s..s + ww], hk, shift1, sub, o);
+            hpass_mid::<TAPS>(&src[s..s + ww], hk16, shift1, sub, o);
         }
     };
     match (fx0, fy0) {
         (true, true) => {
             for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                let s = base + (y + half) * stride + half;
+                let s = base + y * stride;
                 for (d, &v) in o.iter_mut().zip(&src[s..s + w]) {
                     *d = ((v << shift3) as i16).wrapping_sub(bias);
                 }
@@ -1925,19 +1917,19 @@ fn filter16_any<const TAPS: usize>(
         }
         (false, true) => {
             for (y, o) in out.chunks_exact_mut(w).enumerate() {
-                hrow(base + (y + half) * stride, o, bias);
+                hrow(base + y * stride, o, bias);
             }
         }
         (true, false) => {
             for (y, o) in out.chunks_exact_mut(w).enumerate() {
                 let r: [&[u16]; TAPS] = core::array::from_fn(|t| {
-                    let s = base + (y + t) * stride + half;
+                    let s = base + (y + t) * stride;
                     &src[s..s + w]
                 });
                 if narrow {
                     vpass_narrow::<TAPS>(r, vk16, bias, o);
                 } else {
-                    vpass_mid::<TAPS, u16>(r, vk, shift1, MID_BIAS, o);
+                    vpass_mid::<TAPS, u16>(r, vk16, shift1, MID_BIAS, o);
                 }
             }
         }
@@ -1950,7 +1942,7 @@ fn filter16_any<const TAPS: usize>(
             for (y, o) in out.chunks_exact_mut(w).enumerate() {
                 let r: [&[i16]; TAPS] =
                     core::array::from_fn(|t| &rows[(y + t) * w..(y + t + 1) * w]);
-                vpass_mid::<TAPS, i16>(r, vk, 6, MID_BIAS, o);
+                vpass_mid::<TAPS, i16>(r, vk16, 6, MID_BIAS, o);
             }
         }
     }
@@ -1967,7 +1959,7 @@ const LANES: usize = 8;
 #[inline(always)]
 fn hpass_mid<const TAPS: usize>(
     src: &[u16],
-    k: &[i32; TAPS],
+    k: &[i16; TAPS],
     shift1: i32,
     sub: i16,
     out: &mut [i16],
@@ -1977,22 +1969,13 @@ fn hpass_mid<const TAPS: usize>(
     let (blocks, tail) = out.as_chunks_mut::<LANES>();
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;
-        let mut acc = [0i32; LANES];
-        for (t, &kt) in k.iter().enumerate() {
-            let s: &[u16; LANES] = src[x + t..x + t + LANES].try_into().expect("lanes");
-            for (a, &v) in acc.iter_mut().zip(s) {
-                *a += kt * i32::from(v);
-            }
-        }
-        for (d, &a) in o.iter_mut().zip(&acc) {
-            *d = ((a >> shift1) as i16).wrapping_sub(sub);
-        }
+        h_row_mid::<TAPS, LANES>(&src[x..], k, shift1, sub, o);
     }
     let x0 = w - tail.len();
     for (i, d) in tail.iter_mut().enumerate() {
         let mut acc = 0i32;
         for (t, &kt) in k.iter().enumerate() {
-            acc += kt * i32::from(src[x0 + i + t]);
+            acc += i32::from(kt) * i32::from(src[x0 + i + t]);
         }
         *d = ((acc >> shift1) as i16).wrapping_sub(sub);
     }
@@ -2007,16 +1990,7 @@ fn hpass_narrow<const TAPS: usize>(src: &[u16], k: &[i16; TAPS], sub: i16, out: 
     let (blocks, tail) = out.as_chunks_mut::<LANES>();
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;
-        let mut acc = [0i16; LANES];
-        for (t, &kt) in k.iter().enumerate() {
-            let s: &[u16; LANES] = src[x + t..x + t + LANES].try_into().expect("lanes");
-            for (a, &v) in acc.iter_mut().zip(s) {
-                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
-            }
-        }
-        for (d, &a) in o.iter_mut().zip(&acc) {
-            *d = a.wrapping_sub(sub);
-        }
+        h_row_narrow::<TAPS, LANES>(&src[x..], k, sub, o);
     }
     let x0 = w - tail.len();
     for (i, d) in tail.iter_mut().enumerate() {
@@ -2030,9 +2004,9 @@ fn hpass_narrow<const TAPS: usize>(src: &[u16], k: &[i16; TAPS], sub: i16, out: 
 
 /// One vertical filter row with a 16-bit result less `sub`.
 #[inline(always)]
-fn vpass_mid<const TAPS: usize, T: Copy + Into<i32>>(
+fn vpass_mid<const TAPS: usize, T: Lane16>(
     rows: [&[T]; TAPS],
-    k: &[i32; TAPS],
+    k: &[i16; TAPS],
     shift: i32,
     sub: i32,
     out: &mut [i16],
@@ -2042,22 +2016,14 @@ fn vpass_mid<const TAPS: usize, T: Copy + Into<i32>>(
     let (blocks, tail) = out.as_chunks_mut::<LANES>();
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;
-        let mut acc = [0i32; LANES];
-        for (r, &kt) in rows.iter().zip(k) {
-            let s: &[T; LANES] = r[x..x + LANES].try_into().expect("lanes");
-            for (a, &v) in acc.iter_mut().zip(s) {
-                *a += kt * v.into();
-            }
-        }
-        for (d, &a) in o.iter_mut().zip(&acc) {
-            *d = ((a >> shift) - sub) as i16;
-        }
+        let block = rows.map(|row| row[x..x + LANES].try_into().expect("lanes"));
+        v_row_mid::<TAPS, LANES, T>(&block, k, shift, sub, o);
     }
     let x0 = w - tail.len();
     for (i, d) in tail.iter_mut().enumerate() {
         let mut acc = 0i32;
         for (r, &kt) in rows.iter().zip(k) {
-            acc += kt * r[x0 + i].into();
+            acc += i32::from(kt) * i32::from(r[x0 + i].s16());
         }
         *d = ((acc >> shift) - sub) as i16;
     }
@@ -2077,16 +2043,8 @@ fn vpass_narrow<const TAPS: usize>(
     let (blocks, tail) = out.as_chunks_mut::<LANES>();
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;
-        let mut acc = [0i16; LANES];
-        for (r, &kt) in rows.iter().zip(k) {
-            let s: &[u16; LANES] = r[x..x + LANES].try_into().expect("lanes");
-            for (a, &v) in acc.iter_mut().zip(s) {
-                *a = a.wrapping_add(kt.wrapping_mul(v as i16));
-            }
-        }
-        for (d, &a) in o.iter_mut().zip(&acc) {
-            *d = a.wrapping_sub(sub);
-        }
+        let block = rows.map(|row| row[x..x + LANES].try_into().expect("lanes"));
+        v_row_narrow::<TAPS, LANES>(&block, k, sub, o);
     }
     let x0 = w - tail.len();
     for (i, d) in tail.iter_mut().enumerate() {
