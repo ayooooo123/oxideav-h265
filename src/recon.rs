@@ -1072,7 +1072,7 @@ pub(crate) fn predict_inter_pu_into(
     weights: Option<&crate::inter_pred::PuWeights>,
 ) -> Result<(), ReconError> {
     let cat = params.chroma_array_type;
-    if crate::simd::enabled() {
+    if crate::simd::interpolation_enabled() {
         // Build the §8.5.3.3.2 reference planes for each used list.
         let lp0 = build_list_prediction(&l0, params)?;
         let lp1 = build_list_prediction(&l1, params)?;
