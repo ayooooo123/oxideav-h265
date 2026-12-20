@@ -1,11 +1,7 @@
 //! Architecture kernels behind portable ones.
 //!
-//! Every kernel here mirrors a portable form elsewhere in the crate, which
-//! stays the reference. On aarch64 the NEON forms run by default and
-//! [`set_enabled`]`(false)` selects the portable ones at run time; the two
-//! are compared bit for bit by `tests/simd_differential.rs` and this
-//! module's tests. Off aarch64 only the portable forms exist. All of the
-//! crate's `unsafe` code is confined to the `aarch64` submodule.
+//! Each kernel has a portable reference. [`set_enabled`]`(false)` selects
+//! those references even on machines with NEON, SIMD128 or SSE2.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,10 +11,13 @@ mod aarch64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(unsafe_code)]
 mod wasm32;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[allow(unsafe_code)]
+mod x86_64;
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Run the architecture kernels (`true`, the default) or the portable
-/// ones. No effect off aarch64.
+/// ones. Unsupported kernels always use the portable form.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
@@ -27,8 +26,20 @@ pub fn set_enabled(on: bool) {
 #[must_use]
 #[inline(always)]
 pub fn enabled() -> bool {
-    (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
-        && ENABLED.load(Ordering::Relaxed)
+    cfg!(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )) && ENABLED.load(Ordering::Relaxed)
+}
+
+// The x86 kernel handles deblocking, not block interpolation.
+#[inline]
+pub(crate) fn interpolation_enabled() -> bool {
+    cfg!(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )) && enabled()
 }
 
 /// 16-bit filter inputs: samples of at most 15 bits (`u16`, read as the
@@ -171,7 +182,7 @@ pub(crate) fn pred_default_row(
 /// The architecture form of the §8.7.2.5.7 luma filtering of one 4-line
 /// deblocking edge segment (the portable form is `deblock`'s
 /// `filter_luma_sample` over the four lines) with its §8.7.2.5.3 decision
-/// `(dE, dEp, dEq)` (`dE` 1 or 2) and `tc`, no sample suppressed. `q00` is
+/// (`dE` 1 or 2). `write` permits stores to the p and q sides. `q00` is
 /// the index of `q0,0` in `samples` (row stride `stride`); the lines run
 /// down the rows of a vertical edge (`p_i,k` at `q00 + k·stride − 1 − i`,
 /// `q_i,k` at `q00 + k·stride + i`) and along the columns of a horizontal
@@ -184,19 +195,26 @@ pub(crate) fn luma_edge(
     q00: usize,
     stride: usize,
     vertical: bool,
-    decision: (u8, u8, u8),
-    tc: i32,
+    decision: crate::deblock::LumaEdgeDecision,
+    write: (bool, bool),
     max: i32,
 ) -> bool {
     #[cfg(target_arch = "aarch64")]
-    if enabled() {
-        return aarch64::luma_edge(samples, q00, stride, vertical, decision, tc, max);
+    if write == (true, true) && enabled() {
+        let d = (decision.de, decision.dep, decision.deq);
+        return aarch64::luma_edge(samples, q00, stride, vertical, d, decision.tc, max);
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if enabled() {
-        return wasm32::luma_edge(samples, q00, stride, vertical, decision, tc, max);
+    if write == (true, true) && enabled() {
+        let d = (decision.de, decision.dep, decision.deq);
+        return wasm32::luma_edge(samples, q00, stride, vertical, d, decision.tc, max);
     }
-    let _ = (samples, q00, stride, vertical, decision, tc, max);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if max <= 4095 && enabled() {
+        x86_64::luma_edge(samples, q00, stride, vertical, decision, write, max);
+        return true;
+    }
+    let _ = (samples, q00, stride, vertical, decision, write, max);
     false
 }
 
@@ -218,8 +236,8 @@ pub(crate) fn add_residual_row(dst: &mut [u16], res: &[i32], max: i32) -> bool {
 #[cfg(test)]
 static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `f` with the portable kernels, then with the architecture ones (the
-/// portable ones again off aarch64), holding the switch for the whole call
+/// `f` with portable kernels, then with all available architecture
+/// kernels, holding the switch for the whole call
 /// and restoring the default even when `f` panics.
 #[cfg(test)]
 pub(crate) fn both<R>(f: impl Fn() -> R) -> (R, R) {
@@ -237,9 +255,16 @@ pub(crate) fn both<R>(f: impl Fn() -> R) -> (R, R) {
     (portable, f())
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )
+))]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "aarch64")]
     use crate::inter_pred::{RefPlane, interp_chroma_block, interp_luma_block};
 
     struct Lcg(u64);
@@ -256,6 +281,7 @@ mod tests {
 
     /// Every phase pair, bit depths 8..=16, widths on and off the four
     /// lanes, and windows inside and across the plane edges.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn interpolation_matches_portable_on_random_blocks() {
         let mut rng = Lcg(0x4856_4343);
@@ -293,6 +319,7 @@ mod tests {
     /// bit depths 8..=16 (the `i16` and `i32` lanes) and offsets within
     /// and beyond the `i16` range, on picture sizes that leave partial
     /// CTBs and spans of every length.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn sao_matches_portable_on_random_pictures() {
         use crate::picture::{Picture, Plane};
@@ -354,6 +381,7 @@ mod tests {
     /// default combine, uni and bi, through the interpolation kernels):
     /// random PU geometry, motion and samples at every bit depth and
     /// chroma format.
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn inter_prediction_matches_portable_on_random_units() {
         use crate::picture::{Picture, Plane, sub_wh_c};
@@ -443,6 +471,56 @@ mod tests {
                 portable == arch,
                 "case {case}: {w}x{h} at ({x_pb},{y_pb}) cat {cat} {bit_depth}-bit kind {kind}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn luma_edge_matches_scalar_at_limits_and_odd_strides() {
+        use crate::deblock::{LumaEdgeDecision, filter_luma_sample};
+        for depth in [8, 10, 12, 13] {
+            let max = (1 << depth) - 1;
+            for (vertical, along, across) in [(false, 1, 13), (true, 13, 1)] {
+                let q00 = 4 * across + 1;
+                let input: [u16; 13 * 8] = core::array::from_fn(|i| {
+                    [0, max, max - 5, 9, max / 2, max / 2 + 3, 1][i % 7] as u16
+                });
+                for (de, dep, deq) in [(2, 1, 1), (1, 1, 0), (1, 0, 1), (1, 1, 1), (1, 0, 0)] {
+                    let tc = 12 << (depth - 8);
+                    let dec = LumaEdgeDecision {
+                        de,
+                        dep,
+                        deq,
+                        beta: 0,
+                        tc,
+                    };
+                    let (off, on) = both(|| {
+                        let mut buf = input;
+                        let ran = luma_edge(&mut buf, q00, 13, vertical, dec, (true, true), max);
+                        (ran, buf)
+                    });
+                    assert_eq!(off, (false, input));
+                    if depth > 12 {
+                        assert_eq!(on, off);
+                        continue;
+                    }
+                    assert!(on.0);
+                    let mut expected = input;
+                    for k in 0..4 {
+                        let at = q00 + k * along;
+                        let p = core::array::from_fn(|i| i32::from(input[at - (i + 1) * across]));
+                        let q = core::array::from_fn(|i| i32::from(input[at + i * across]));
+                        let row = filter_luma_sample(p, q, de, dep, deq, tc, depth);
+                        for i in 0..row.ndp {
+                            expected[at - (i + 1) * across] = row.p[i] as u16;
+                        }
+                        for i in 0..row.ndq {
+                            expected[at + i * across] = row.q[i] as u16;
+                        }
+                    }
+                    assert_eq!(on.1, expected, "depth {depth} vertical {vertical} {dec:?}");
+                }
+            }
         }
     }
 

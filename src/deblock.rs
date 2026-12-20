@@ -1002,16 +1002,28 @@ pub fn filter_luma_block_edge_gated(
     if dec.de == 0 {
         return dec;
     }
-    // Without suppressed samples, the architecture kernel filters and
-    // stores the four lines.
-    if no_filter.is_none()
+    // On the 4×4 grid each side fits in one suppression cell. Both
+    // sides still contribute to the decision and all filtered values.
+    let sides = match no_filter {
+        None => Some((true, true)),
+        Some(map) if (ex | ey) & 3 == 0 => {
+            let (px, py) = plane.edge_xy(ex, ey, edge, true, 0, 0);
+            let write = (!map.at_luma(px, py), !map.at_luma(ex, ey));
+            if write == (false, false) {
+                return dec;
+            }
+            Some(write)
+        }
+        Some(_) => None,
+    };
+    if let Some(write) = sides
         && crate::simd::luma_edge(
             plane.samples,
             o,
             plane.stride,
             matches!(edge, EdgeType::Vertical),
-            (dec.de, dec.dep, dec.deq),
-            tc,
+            dec,
+            write,
             (1 << bit_depth) - 1,
         )
     {
@@ -2739,6 +2751,72 @@ mod tests {
         // Samples far from the edge (col 0, col 15) are untouched.
         assert_eq!(plane.get(0, 0), 120);
         assert_eq!(plane.get(15, 0), 128);
+    }
+
+    #[test]
+    fn luma_mask_preserves_each_suppressed_cell_in_both_directions() {
+        const STRIDE: usize = 19;
+        for edge in [EdgeType::Vertical, EdgeType::Horizontal] {
+            for (ex, ey) in [(8, 16), (9, 17)] {
+                for (step, kind) in [(3, 2), (20, 1)] {
+                    let pos = EdgePos { ex, ey, edge };
+                    let mut input = [0; STRIDE * 16];
+                    for (i, sample) in input.iter_mut().enumerate() {
+                        let (x, y) = (i % STRIDE, i / STRIDE + 8);
+                        let q = if edge == EdgeType::Vertical {
+                            x >= ex
+                        } else {
+                            y >= ey
+                        };
+                        *sample = if q { 80 + step } else { 80 };
+                    }
+                    let filtered = |map: Option<&NoFilterMap<'_>>| {
+                        let mut buf = input;
+                        let mut plane = SamplePlane {
+                            samples: &mut buf,
+                            width: 16,
+                            stride: STRIDE,
+                            y_origin: 8,
+                        };
+                        let dec =
+                            filter_luma_block_edge_gated(&mut plane, pos, 2, qp8(37, 37), map);
+                        assert_eq!(dec.de, kind);
+                        (dec, buf)
+                    };
+                    let (dec, plain) = filtered(None);
+                    assert_ne!(plain, input);
+                    for mask in 0..4 {
+                        let cells: [u8; 24] = core::array::from_fn(|i| {
+                            let q = if edge == EdgeType::Vertical {
+                                i % 4 >= 2
+                            } else {
+                                i / 4 >= 4
+                            };
+                            if q {
+                                mask & NO_DEBLOCK
+                            } else {
+                                mask & NO_FILTER
+                            }
+                        });
+                        let map = NoFilterMap {
+                            cells: &cells,
+                            w_cells: 4,
+                        };
+                        let (got, buf) = filtered(Some(&map));
+                        assert_eq!(got, dec);
+                        for (i, &actual) in buf.iter().enumerate() {
+                            let (x, y) = (i % STRIDE, i / STRIDE + 8);
+                            let protected = x >= 16 || map.at_luma(x, y);
+                            assert_eq!(
+                                actual,
+                                if protected { input[i] } else { plain[i] },
+                                "{pos:?} mask={mask} step={step} ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// §8.7.2.5.4: a large step at low QP leaves the plane byte-identical.
