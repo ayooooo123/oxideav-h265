@@ -675,7 +675,6 @@ fn resolve_merge(
     let neigh = spatial_neighbours(field, &merge_geom, ctx, available);
     let par = par_mrg_tests(&merge_geom, ctx.log2_par_mrg_level);
     let spatial = derive_spatial_merge_candidates(&neigh, part, par);
-    let col = temporal_merge_candidate(&merge_geom, ctx, ctx.slice_is_b);
 
     let zero_num_ref_idx = if ctx.slice_is_b {
         ctx.num_ref_idx_l0_active.min(ctx.num_ref_idx_l1_active)
@@ -692,8 +691,11 @@ fn resolve_merge(
     // RefPicListX[ refIdx ] POC; the original PB size drives the eq 8-122
     // step-10 reduction.
     let pb_w_plus_h = (geom.n_pb_w + geom.n_pb_h) as u32;
-    let ref_poc = ctx.ref_poc;
-    let chosen = build_merge_candidate(&spatial, col, params, merge_idx, pb_w_plus_h, ref_poc);
+    // A spatial hit needs neither the collocated picture nor a padded list.
+    let chosen = spatial.select(merge_idx, pb_w_plus_h).unwrap_or_else(|| {
+        let col = temporal_merge_candidate(&merge_geom, ctx, ctx.slice_is_b);
+        build_merge_candidate(&spatial, col, params, merge_idx, pb_w_plus_h, ctx.ref_poc)
+    });
 
     // §8.5.3.2.1 step 9 (eqs 8-124/8-125): the merged motion vector is
     // rounded to integer resolution when use_integer_mv_flag is 1 or
@@ -1047,6 +1049,39 @@ mod tests {
         assert!(!out.pred_flag_l1);
         assert_eq!(out.ref_idx_l0, 0);
         assert_eq!(out.mv_l0, [12, -4]);
+    }
+
+    #[test]
+    fn spatial_merge_skips_duplicate_and_reduces_bi_for_8x4() {
+        let mut field = intra_field(32, 32);
+        // A1 and B1 match, so B0 is the second available candidate.
+        let first = inter_cell_l0(0, [4, 0]);
+        field.fill_rect(4, 8, 4, 4, first);
+        field.fill_rect(12, 4, 4, 4, first);
+        field.fill_rect(
+            16,
+            4,
+            4,
+            4,
+            MotionCell {
+                pred_flag_l1: true,
+                ref_poc_l1: 0,
+                mv_l1: [2, 6],
+                ..inter_cell_l0(0, [12, -4])
+            },
+        );
+        let mut ctx = base_ctx(&|_, _| 0, &|_, _| false, &|_, _| true, &|_| false);
+        ctx.slice_is_b = true;
+        let geom = PuGeometry {
+            n_pb_h: 4,
+            part_mode: PartMode::Part2NxN,
+            ..geom_2nx2n(8, 8, 8)
+        };
+        let out = resolve_pu_motion(&field, &geom, &merge_pu(1), &ctx, &|_, _| true);
+        assert_eq!(out.mv_l0, [12, -4]);
+        assert!(out.pred_flag_l0);
+        assert!(!out.pred_flag_l1);
+        assert_eq!(out.ref_idx_l1, -1);
     }
 
     #[test]

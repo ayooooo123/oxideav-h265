@@ -324,17 +324,26 @@ pub struct SpatialMergeCandidates {
 }
 
 impl SpatialMergeCandidates {
+    fn ordered(&self) -> impl Iterator<Item = MergeCandidate> + '_ {
+        [&self.a1, &self.b1, &self.b0, &self.a0, &self.b2]
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// Later candidates cannot change the spatial prefix of mergeCandList.
+    pub(crate) fn select(&self, idx: usize, pb_w_plus_h: u32) -> Option<MergeCandidate> {
+        self.ordered()
+            .nth(idx)
+            .map(|c| reduce_merge(c, pb_w_plus_h))
+    }
+
     /// §8.5.3.2.2 step 5 — append the available spatial candidates into a
     /// `mergeCandList` in the spec order A1, B1, B0, A0, B2 (eq 8-119,
     /// minus the temporal `Col` candidate, which the driver inserts after
     /// these). The list is grown in place.
     pub fn append_to(&self, list: &mut Vec<MergeCandidate>) {
-        for c in [self.a1, self.b1, self.b0, self.a0, self.b2]
-            .into_iter()
-            .flatten()
-        {
-            list.push(c);
-        }
+        list.extend(self.ordered());
     }
 }
 
@@ -521,7 +530,10 @@ where
     );
     // Step 9: select N = mergeCandList[ merge_idx ].
     let idx = merge_idx.min(list.len().saturating_sub(1));
-    let mut chosen = list[idx];
+    reduce_merge(list[idx], pb_w_plus_h)
+}
+
+fn reduce_merge(mut chosen: MergeCandidate, pb_w_plus_h: u32) -> MergeCandidate {
     // Step 10: (nOrigPbW + nOrigPbH == 12) ⇒ drop L1, keep uni-L0.
     if chosen.pred_flag_l0 && chosen.pred_flag_l1 && pb_w_plus_h == 12 {
         chosen.pred_flag_l1 = false;
