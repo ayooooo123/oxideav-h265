@@ -53,6 +53,32 @@ fn assert_budget_invariant(stream: &[u8], what: &str) {
 }
 
 #[test]
+fn first_wavefront_picture_is_complete_at_the_next_boundary_even_after_reset() {
+    use fixture_bytes::{WPP_HEVC, WPP_YUV, r410::WPPSLICES_HEVC, r410::WPPSLICES_YUV};
+    for (bitstream, pixels) in [(WPP_HEVC, WPP_YUV), (WPPSLICES_HEVC, WPPSLICES_YUV)] {
+        for threads in [1, 2, 5] {
+            let mut dec = SequenceDecoder::new();
+            dec.set_threads(threads);
+            for pts in [40, 0] {
+                dec.set_packet_pts(Some(pts));
+                dec.push_annexb(bitstream).unwrap();
+                // Start the next picture without flushing the decoder.
+                let next = oxideav_h265::NalIter::new(bitstream)
+                    .map(Result::unwrap)
+                    .find(|unit| unit.header.is_vcl())
+                    .unwrap();
+                dec.push_nal_unit(next).unwrap();
+                let ready = dec.take_decoded();
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].pts, Some(pts));
+                assert_eq!(ready[0].picture.to_planar_u8().unwrap(), pixels);
+                dec.reset().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn staged_fixtures_decode_identically_under_any_budget() {
     use fixture_bytes::*;
     for (name, stream) in [

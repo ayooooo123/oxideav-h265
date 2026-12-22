@@ -1307,6 +1307,10 @@ impl SequenceDecoder {
             && !self.tolerant
             && !plan.multi_layer
             && !self.flushing;
+        // At a fresh random-access point there are no other pictures to
+        // overlap yet. Share this one across its independent entry points
+        // if the row plan is valid, then return to picture threading.
+        let first_irap = !self.seen_picture && layer_id == 0 && nal_kind.is_irap();
         if frame_threaded {
             // At most `threads` pictures in flight: wait for the oldest
             // ones beyond that.
@@ -1878,14 +1882,14 @@ impl SequenceDecoder {
         } else {
             self.threads.max(1)
         };
-        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer && !frame_threaded;
-        let wavefront_plan = parallel
+        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer;
+        let wavefront_plan = (parallel && (!frame_threaded || first_irap))
             .then(|| wavefront::WavefrontPlan::build(segs, sps, pps, &geom))
             .flatten();
-        let tile_plan = (parallel && wavefront_plan.is_none())
+        let tile_plan = (parallel && !frame_threaded && wavefront_plan.is_none())
             .then(|| wavefront::TilePlan::build(segs, sps, pps, &geom))
             .flatten();
-        let (picture, motion) = if frame_threaded {
+        let (picture, motion) = if frame_threaded && wavefront_plan.is_none() {
             // The DPB / output stand-ins of this picture; its worker
             // publishes the rows as they become final.
             let geometry = Picture::new_band(
