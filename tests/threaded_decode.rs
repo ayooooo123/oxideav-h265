@@ -53,6 +53,42 @@ fn assert_budget_invariant(stream: &[u8], what: &str) {
 }
 
 #[test]
+fn first_wavefront_picture_is_complete_at_the_next_boundary_even_after_reset() {
+    use fixture_bytes::{WPP_HEVC, WPP_YUV, r410::WPPSLICES_HEVC, r410::WPPSLICES_YUV};
+    for (bitstream, pixels) in [(WPP_HEVC, WPP_YUV), (WPPSLICES_HEVC, WPPSLICES_YUV)] {
+        for threads in [1, 2, 5] {
+            let mut dec = SequenceDecoder::new();
+            dec.set_threads(threads);
+            for pts in [40, 0] {
+                dec.set_packet_pts(Some(pts));
+                dec.push_annexb(bitstream).unwrap();
+                // The next VPS ends the first picture without a flush.
+                dec.set_packet_pts(Some(pts + 1));
+                dec.push_annexb(bitstream).unwrap();
+                let ready = dec.take_decoded();
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].pts, Some(pts));
+                assert_eq!(ready[0].picture.to_planar_u8().unwrap(), pixels);
+
+                // Close the second picture with a VPS too, so normal
+                // picture threading resumes before we join the workers.
+                let vps = oxideav_h265::NalIter::new(bitstream)
+                    .map(Result::unwrap)
+                    .find(|unit| unit.header.nal_unit_type == 32)
+                    .unwrap();
+                dec.push_nal_unit(vps).unwrap();
+                dec.flush().unwrap();
+                let next = dec.take_decoded();
+                assert_eq!(next.len(), 1);
+                assert_eq!(next[0].pts, Some(pts + 1));
+                assert_eq!(next[0].picture.to_planar_u8().unwrap(), pixels);
+                dec.reset().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn staged_fixtures_decode_identically_under_any_budget() {
     use fixture_bytes::*;
     for (name, stream) in [

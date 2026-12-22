@@ -1275,6 +1275,13 @@ impl SequenceDecoder {
 
     fn decode_picture(&mut self, segs: &[SegmentData]) -> Result<(), SequenceError> {
         let indep = &segs[0];
+        // §7.4.7.1: every segment in a picture must select the same PPS.
+        // Check before either row or picture workers inherit its settings.
+        if segs[1..].iter().any(|s| {
+            s.header.slice_pic_parameter_set_id != indep.header.slice_pic_parameter_set_id
+        }) {
+            return Err(SequenceError::Malformed("picture changes slice parameter set"));
+        }
         let pic_pts = indep.pts;
         if indep.header.dependent_slice_segment_flag {
             return Err(SequenceError::Malformed(
@@ -1307,6 +1314,10 @@ impl SequenceDecoder {
             && !self.tolerant
             && !plan.multi_layer
             && !self.flushing;
+        // At a fresh random-access point there are no other pictures to
+        // overlap yet. Share this one across its independent entry points
+        // if the row plan is valid, then return to picture threading.
+        let first_irap = !self.seen_picture && layer_id == 0 && nal_kind.is_irap();
         if frame_threaded {
             // At most `threads` pictures in flight: wait for the oldest
             // ones beyond that.
@@ -1878,14 +1889,14 @@ impl SequenceDecoder {
         } else {
             self.threads.max(1)
         };
-        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer && !frame_threaded;
-        let wavefront_plan = parallel
+        let parallel = workers > 1 && !self.tolerant && !plan.multi_layer;
+        let wavefront_plan = (parallel && (!frame_threaded || first_irap))
             .then(|| wavefront::WavefrontPlan::build(segs, sps, pps, &geom))
             .flatten();
-        let tile_plan = (parallel && wavefront_plan.is_none())
+        let tile_plan = (parallel && !frame_threaded && wavefront_plan.is_none())
             .then(|| wavefront::TilePlan::build(segs, sps, pps, &geom))
             .flatten();
-        let (picture, motion) = if frame_threaded {
+        let (picture, motion) = if frame_threaded && wavefront_plan.is_none() {
             // The DPB / output stand-ins of this picture; its worker
             // publishes the rows as they become final.
             let geometry = Picture::new_band(
