@@ -470,6 +470,8 @@ struct AccessUnit {
     poc_reset_period: Option<u8>,
     /// PTS of the packet that began this access unit.
     pts: Option<i64>,
+    /// Apply preroll to every output layer of this access unit.
+    discard: bool,
 }
 
 /// The whole-bitstream decoder: parameter-set activation + per-picture
@@ -519,6 +521,7 @@ pub struct SequenceDecoder {
     eos_seen: bool,
     /// PTS of the packet currently being fed.
     packet_pts: Option<i64>,
+    packet_discard: bool,
     /// Frame threading: the pictures whose slice data workers are
     /// decoding, in decode order.
     inflight: std::collections::VecDeque<InFlightJob>,
@@ -937,6 +940,7 @@ impl SequenceDecoder {
                         self.au.max_layer = None;
                     }
                     self.au.pts = self.packet_pts.take();
+                    self.au.discard = std::mem::take(&mut self.packet_discard);
                 }
                 self.au.seen_vcl = true;
             }
@@ -1116,6 +1120,7 @@ impl SequenceDecoder {
         // Picture order counts are derived afresh from the seek point.
         self.state = PictureSequenceState::default();
         self.packet_pts = None;
+        self.packet_discard = false;
         // The pictures after the seek start a new coded video sequence
         // for output ordering; the first IRAP does not count again.
         self.cvs_index += 1;
@@ -1152,6 +1157,14 @@ impl SequenceDecoder {
     #[must_use]
     pub fn cvs_index(&self) -> u32 {
         self.cvs_index
+    }
+
+    /// The packet PTS and its preroll decision belong to just the first
+    /// access unit starting in that packet. A previous picture can still
+    /// be pending until its first slice arrives.
+    pub(crate) fn set_packet_timing(&mut self, pts: Option<i64>, discard: bool) {
+        self.set_packet_pts(pts);
+        self.packet_discard = discard;
     }
 
     /// Set the packet-level PTS for the upcoming access unit.
@@ -2011,6 +2024,7 @@ impl SequenceDecoder {
             self.state.dpb_mut().remove(idx);
         }
         let output = indep.header.pic_output_flag
+            && !self.au.discard
             && plan.output.contains(&layer_id)
             && (layer_id == 0 || initialized || self.output_uninitialized_layers);
         let poc = ref_state.poc;
