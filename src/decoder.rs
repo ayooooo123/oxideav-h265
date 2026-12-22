@@ -17,11 +17,12 @@
 //! an empty packet flushes the reorder queue.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use oxideav_core::{
-    CodecId, CodecOptions, CodecOptionsStruct, CodecParameters, Decoder, Error, Frame,
-    LayerIdentity, LayerInfo, OptionField, OptionKind, OptionValue, Packet, PixelFormat, Result,
-    VideoFrame, VideoPlane, parse_options,
+    CodecId, CodecOptions, CodecOptionsStruct, CodecParameters, DecodedFrame as CoreFrame, Decoder,
+    Error, Frame, LayerIdentity, LayerInfo, OptionField, OptionKind, OptionValue, Packet,
+    PixelFormat, Result, VideoFrame, VideoPicture, VideoPlane, parse_options,
 };
 
 use crate::hvcc::{
@@ -70,9 +71,15 @@ struct OutDesc {
     layers: Vec<LayerInfo>,
 }
 
+/// Keep native wide samples until the caller chooses an output API.
+enum Output {
+    Owned(Frame),
+    Native(Planar),
+}
+
 /// One frame waiting in output order.
 struct Ready {
-    frame: Frame,
+    frame: Output,
     /// `Some` for a *shape-bearing* frame — every frame of a
     /// single-layer stream; of a multi-layer stream, the frames of the
     /// highest output layer (the layer `output_params` describes).
@@ -424,33 +431,42 @@ impl H265Decoder {
                 pixel_format: layout.1,
                 traits: self.seq.frame_traits(f.cvs_index, f.layer_id),
             };
-            // §7.4.3.2.1 — output the conformance-cropped picture,
-            // packed straight from the decoded planes.
-            let mut frame = video_frame_owned(f.picture, &f.crop, f.pts, |plane| {
-                if recycle {
-                    self.seq.recycle_plane(plane);
-                }
-            });
-            if let Some(structure) = &layers {
-                // A multi-layer stream: every frame names its layer, view
-                // and access unit (the per-frame identity pairing with
-                // the `CodecParameters::layers` description).
-                let mut id = LayerIdentity::new(u16::from(f.layer_id)).with_access_unit(f.au_index);
-                if let Some(v) = structure
+            let picture = Planar::new(f.picture, &f.crop, f.pts);
+            // A VideoPicture carries only pixels and PTS. Keep layer side
+            // records on owned frames, and pack 8-bit samples immediately
+            // rather than queueing twice their output size.
+            let frame = if cfg!(target_endian = "little")
+                && picture.wide
+                && layers.is_none()
+                && layout.1.is_some()
+                && picture
+                    .image_planes()
                     .iter()
-                    .find(|l| l.layer_id == f.layer_id)
-                    .and_then(|l| l.view_id)
-                {
-                    id = id.with_view_id(v);
+                    .all(|p| p.width > 0 && p.rows > 0)
+            {
+                Output::Native(picture)
+            } else {
+                let mut frame = video_frame_owned(picture, recycle.then_some(&mut self.seq));
+                if let Some(structure) = &layers {
+                    let mut id =
+                        LayerIdentity::new(u16::from(f.layer_id)).with_access_unit(f.au_index);
+                    if let Some(v) = structure
+                        .iter()
+                        .find(|l| l.layer_id == f.layer_id)
+                        .and_then(|l| l.view_id)
+                    {
+                        id = id.with_view_id(v);
+                    }
+                    frame.set_layer(id);
                 }
-                frame.set_layer(id);
-            }
+                Output::Owned(Frame::Video(frame))
+            };
             let desc = (f.layer_id == described_layer).then(|| OutDesc {
                 shape,
                 layers: layer_infos.clone(),
             });
             self.ready.push_back(Ready {
-                frame: Frame::Video(frame),
+                frame,
                 desc,
                 layout,
             });
@@ -483,7 +499,7 @@ impl H265Decoder {
     /// queued and comes out on the next call). The description and the
     /// generation move together, exactly when the event is returned;
     /// the first description resolves silently.
-    fn next_ready(&mut self) -> Option<Frame> {
+    fn next_ready(&mut self) -> Option<Output> {
         let front = self.ready.front()?;
         if let Some(desc) = &front.desc
             && self.emitted.as_ref() != Some(desc)
@@ -493,12 +509,28 @@ impl H265Decoder {
             if !first {
                 self.params_generation = self.params_generation.wrapping_add(1);
                 let params = self.output_params().expect("a description was just set");
-                return Some(Frame::StreamParams(Box::new(params)));
+                return Some(Output::Owned(Frame::StreamParams(Box::new(params))));
             }
         }
         let ready = self.ready.pop_front()?;
         self.last_output = Some(ready.layout);
         Some(ready.frame)
+    }
+
+    fn receive_output(&mut self) -> Result<Output> {
+        if let Some(f) = self.next_ready() {
+            return Ok(f);
+        }
+        if self.flushed {
+            if !self.reorder.is_empty() {
+                self.drain(true);
+                if let Some(f) = self.next_ready() {
+                    return Ok(f);
+                }
+            }
+            return Err(Error::Eof);
+        }
+        Err(Error::NeedMore)
     }
 
     /// The [`Layout`] `output_*` report: the frame last returned, or before
@@ -565,19 +597,20 @@ impl Decoder for H265Decoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some(f) = self.next_ready() {
-            return Ok(f);
-        }
-        if self.flushed {
-            if !self.reorder.is_empty() {
-                self.drain(true);
-                if let Some(f) = self.next_ready() {
-                    return Ok(f);
-                }
-            }
-            return Err(Error::Eof);
-        }
-        Err(Error::NeedMore)
+        Ok(match self.receive_output()? {
+            Output::Owned(frame) => frame,
+            Output::Native(picture) => Frame::Video(video_frame_owned(
+                picture,
+                (!self.flushed).then_some(&mut self.seq),
+            )),
+        })
+    }
+
+    fn receive_decoded(&mut self) -> Result<CoreFrame> {
+        Ok(match self.receive_output()? {
+            Output::Owned(frame) => CoreFrame::Owned(frame),
+            Output::Native(picture) => CoreFrame::Picture(Box::new(picture)),
+        })
     }
 
     fn output_video_dimensions(&self) -> Option<(u32, u32)> {
@@ -667,69 +700,113 @@ fn frame_layout(pic: &Picture, crop: &CropWindow) -> Layout {
     (dims, format)
 }
 
-/// Pack the §7.4.3.2.1 conformance-cropped window of a reconstructed
-/// [`Picture`] into a [`VideoFrame`] (8-bit planes as one byte per
-/// sample; higher bit depths as little-endian 16-bit, the planar
-/// `p010le`-family layout). The window is clamped to the coded picture
-/// as [`Picture::cropped`] does and read straight from the decoded
-/// planes. Each plane buffer is handed to `release` as soon as it is
-/// packed.
-fn video_frame_owned(
-    pic: Picture,
-    crop: &CropWindow,
+/// A conformance window in the original DPB allocation, in samples.
+struct PlaneWindow {
+    buf: Arc<Vec<u16>>,
+    start: usize,
+    stride: usize,
+    width: usize,
+    rows: usize,
+}
+
+impl PlaneWindow {
+    fn row(&self, row: usize) -> &[u16] {
+        let start = self.start + row * self.stride;
+        &self.buf[start..start + self.width]
+    }
+}
+
+/// Both output APIs use the same §7.4.3.2.1 crop and plane order.
+struct Planar {
+    planes: [PlaneWindow; 3],
+    count: usize,
+    wide: bool,
     pts: Option<i64>,
-    mut release: impl FnMut(std::sync::Arc<Vec<u16>>),
-) -> VideoFrame {
-    let chroma = pic.chroma_array_type() != 0;
-    let wide = pic.bit_depth(Plane::Luma) > 8 || (chroma && pic.bit_depth(Plane::Cb) > 8);
-    let (lw, _) = pic.plane_dims(Plane::Luma);
-    let (x0, y0, w, h) = visible_window(&pic, crop);
-    // (x, y, width, height, plane stride) per packed plane.
-    let mut windows = vec![(x0, y0, w, h, lw)];
-    if chroma {
+}
+
+impl Planar {
+    fn new(pic: Picture, crop: &CropWindow, pts: Option<i64>) -> Self {
+        let chroma = pic.chroma_array_type() != 0;
+        let wide = pic.bit_depth_luma() > 8 || (chroma && pic.bit_depth_chroma() > 8);
+        let (x, y, w, h) = visible_window(&pic, crop);
         let (sw, sh) = sub_wh_c(pic.chroma_array_type());
-        let window = (
-            x0 / sw,
-            y0 / sh,
-            w / sw,
-            h / sh,
-            pic.plane_dims(Plane::Cb).0,
-        );
-        windows.extend([window, window]);
-    }
-    let mut out = Vec::with_capacity(windows.len());
-    for (buf, (x, y, w, h, stride)) in pic.into_shared_planes().into_iter().zip(windows) {
-        let rows = h.min((buf.len() / stride.max(1)).saturating_sub(y));
-        let row = |r: usize| &buf[(y + r) * stride + x..(y + r) * stride + x + w];
-        let (stride, data) = if w == 0 {
-            (0, Vec::new())
-        } else if wide {
-            // Filled in place of a zeroed buffer: every byte is written once.
-            let mut data = Vec::with_capacity(w * rows * 2);
-            for r in 0..rows {
-                let mut src8 = row(r).chunks_exact(8);
-                for s in &mut src8 {
-                    let s: &[u16; 8] = s.try_into().unwrap();
-                    let mut bytes = [0u8; 16];
-                    for (pair, &v) in bytes.chunks_exact_mut(2).zip(s) {
-                        pair.copy_from_slice(&v.to_le_bytes());
-                    }
-                    data.extend_from_slice(&bytes);
-                }
-                for &v in src8.remainder() {
-                    data.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            (w * 2, data)
-        } else {
-            let mut data = Vec::with_capacity(w * rows);
-            for r in 0..rows {
-                data.extend(row(r).iter().map(|&v| v as u8));
-            }
-            (w, data)
+        let lw = pic.plane_dims(Plane::Luma).0;
+        let cw = pic.plane_dims(Plane::Cb).0;
+        let [luma, cb, cr] = pic.into_shared_planes();
+        let window = |buf: Arc<Vec<u16>>, stride: usize, sx: usize, sy: usize| PlaneWindow {
+            start: (y / sy) * stride + x / sx,
+            stride,
+            width: w / sx,
+            rows: (h / sy).min((buf.len() / stride.max(1)).saturating_sub(y / sy)),
+            buf,
         };
-        release(buf);
-        out.push(VideoPlane { stride, data });
+        Self {
+            planes: [
+                window(luma, lw, 1, 1),
+                window(cb, cw, sw, sh),
+                window(cr, cw, sw, sh),
+            ],
+            count: if chroma { 3 } else { 1 },
+            wide,
+            pts,
+        }
     }
-    VideoFrame { pts, planes: out }
+
+    fn image_planes(&self) -> &[PlaneWindow] {
+        &self.planes[..self.count]
+    }
+}
+
+// Only wide, little-endian output is handed out as a VideoPicture.
+impl VideoPicture for Planar {
+    fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    fn plane_count(&self) -> usize {
+        self.count
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.image_planes().get(plane).map_or(0, |p| p.rows)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        let p = self.image_planes().get(plane)?;
+        (row < p.rows).then(|| bytemuck::cast_slice(p.row(row)))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.planes.iter().map(|p| p.buf.capacity() * 2).sum()
+    }
+}
+
+/// Pack only when required, returning each allocation to the decoder
+/// as soon as its visible samples have been copied.
+fn video_frame_owned(pic: Planar, mut recycle: Option<&mut SequenceDecoder>) -> VideoFrame {
+    let mut planes = Vec::with_capacity(pic.count);
+    for p in pic.planes.into_iter().take(pic.count) {
+        let stride = p.width * if pic.wide { 2 } else { 1 };
+        let mut data = Vec::with_capacity(stride * p.rows);
+        if p.width > 0 {
+            for r in 0..p.rows {
+                let row = p.row(r);
+                if !pic.wide {
+                    data.extend(row.iter().map(|&v| v as u8));
+                } else if cfg!(target_endian = "little") {
+                    data.extend_from_slice(bytemuck::cast_slice(row));
+                } else {
+                    data.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+        }
+        if let Some(seq) = recycle.as_deref_mut() {
+            seq.recycle_plane(p.buf);
+        }
+        planes.push(VideoPlane { stride, data });
+    }
+    VideoFrame {
+        pts: pic.pts,
+        planes,
+    }
 }
