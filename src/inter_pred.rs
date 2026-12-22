@@ -208,6 +208,45 @@ impl<'a> RefPlane<'a> {
         }
     }
 
+    /// Default full-pel prediction. Reject either border before waiting
+    /// on a reference or writing a sample; the filter handles extension.
+    pub(crate) fn predict_integer(
+        &self,
+        (x, y): (i32, i32),
+        second: Option<(&Self, (i32, i32))>,
+        (w, h): (usize, usize),
+        dst: &mut [u16],
+        stride: usize,
+    ) -> bool {
+        let fits = |p: &Self, x: i32, y: i32| {
+            x >= 0 && y >= 0 && x as usize + w <= p.width && y as usize + h <= p.height
+        };
+        if !fits(self, x, y) || second.is_some_and(|(p, (u, v))| !fits(p, u, v)) {
+            return false;
+        }
+        self.ensure_rows(y, y + h as i32);
+        let x = x as usize;
+        let mut band = None;
+        if let Some((other, (u, v))) = second {
+            other.ensure_rows(v, v + h as i32);
+            let u = u as usize;
+            let mut other_band = None;
+            for j in 0..h {
+                let a = &self.row_cached(y as usize + j, &mut band)[x..x + w];
+                let b = &other.row_cached(v as usize + j, &mut other_band)[u..u + w];
+                for ((out, &a), &b) in dst[j * stride..][..w].iter_mut().zip(a).zip(b) {
+                    *out = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
+                }
+            }
+        } else {
+            for j in 0..h {
+                let src = self.row_cached(y as usize + j, &mut band);
+                dst[j * stride..][..w].copy_from_slice(&src[x..x + w]);
+            }
+        }
+        true
+    }
+
     /// Sample at full-sample location `( x, y )` with the §8.5.3.3.3
     /// `Clip3( 0, dim − 1, … )` edge extension (equations 8-222 / 8-223 /
     /// 8-239 / 8-240). `x` and `y` may be negative or past the edge.
@@ -384,6 +423,7 @@ pub fn interp_luma_block(
             kernel(y_frac),
             n_pb_w,
             bit_depth,
+            true,
             &mut s.work.interp,
             &mut out,
         );
@@ -450,6 +490,7 @@ pub fn interp_chroma_block(
             kernel(y_frac),
             block_w,
             bit_depth,
+            true,
             &mut s.work.interp,
             &mut out,
         );
@@ -610,10 +651,14 @@ fn interp_into<const TAPS: usize>(
     vk: Option<&[i16; TAPS]>,
     w: usize,
     bit_depth: u8,
+    samples_fit_depth: bool,
     scratch: &mut InterpScratch,
     out: &mut [i32],
 ) {
     let h = out.len() / w;
+    // For mixed-depth reconstruction bit_depth controls output rounding,
+    // not the magnitude of the input samples or the first pass.
+    let narrow = samples_fit_depth && bit_depth <= 12;
     let shift1 = interp_shift1(bit_depth);
     let before = (TAPS / 2 - 1) as i64;
     let (x0, ww) = match hk {
@@ -663,13 +708,13 @@ fn interp_into<const TAPS: usize>(
         }
         (Some(k), None) | (None, Some(k)) => {
             let step = if hk.is_some() { 1 } else { stride };
-            let byte = bit_depth == 8;
-            if bit_depth <= 12 && simd::interp_pass(src, stride, step, k, byte, shift1, w, out) {
+            let byte = narrow && bit_depth == 8;
+            if narrow && simd::interp_pass(src, stride, step, k, byte, shift1, w, out) {
                 return;
             }
             if byte {
                 filter_block(src, stride, step, k, 0, w, out, byte16, i32::from);
-            } else if bit_depth <= 12 {
+            } else if narrow {
                 filter_block(src, stride, step, k, shift1, w, out, sample16, same);
             } else {
                 filter_block(src, stride, step, k, shift1, w, out, sample32, same);
@@ -677,7 +722,7 @@ fn interp_into<const TAPS: usize>(
         }
         (Some(hk), Some(vk)) => {
             let len = wh * w;
-            if bit_depth <= 12 {
+            if narrow {
                 if scratch.rows16.len() < len {
                     scratch.rows16.resize(len, 0);
                 }
@@ -1220,6 +1265,7 @@ fn list_luma_into(
         kernel(y_frac),
         w,
         geom.bit_depth_luma,
+        true,
         scratch,
         prefix(out, w * h),
     );
@@ -1257,6 +1303,7 @@ fn list_chroma_into(
         kernel(y_frac),
         w,
         geom.bit_depth_chroma,
+        true,
         scratch,
         prefix(out, w * h),
     );
@@ -1449,7 +1496,8 @@ fn chroma_prediction<'w, 'a>(
 /// §8.5.3.3.3.2 into a caller buffer: the `n_pb_w × n_pb_h`
 /// intermediate luma prediction at `( x_int, y_int )` / `( x_frac,
 /// y_frac )` (the inputs are not validated — the motion-vector split
-/// always yields in-range fractions).
+/// always yields in-range fractions). This wide fallback also handles a
+/// reference deeper than the destination. Keep both passes in i32.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn interp_luma_into(
@@ -1473,6 +1521,7 @@ pub fn interp_luma_into(
             kernel(y_frac),
             n_pb_w,
             bit_depth,
+            false,
             &mut s.work.interp,
             &mut out[..n_pb_w * n_pb_h],
         );
@@ -1503,6 +1552,7 @@ pub fn interp_chroma_into(
             kernel(y_frac),
             block_w,
             bit_depth,
+            false,
             &mut s.work.interp,
             &mut out[..block_w * block_h],
         );
@@ -1755,7 +1805,7 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
                 let r: [&[u16; W]; TAPS] =
                     core::array::from_fn(|t| win(y + t, W).try_into().expect("row"));
                 if taps.narrow {
-                    v_row_narrow::<TAPS, W>(&r, taps.vk16, bias, o);
+                    v_row_narrow::<TAPS, W, u16, false>(&r, taps.vk16, bias, o);
                 } else {
                     v_row_mid::<TAPS, W, u16>(&r, taps.vk16, taps.shift1, MID_BIAS, o);
                 }
@@ -1774,9 +1824,28 @@ fn filter16_fixed<const TAPS: usize, const W: usize>(
                     h_row_mid::<TAPS, W>(win(j, W + TAPS - 1), taps.hk16, taps.shift1, 0, r);
                 }
             }
-            for (y, o) in out.iter_mut().enumerate() {
-                let r: [&[i16; W]; TAPS] = core::array::from_fn(|t| &mid[y + t]);
-                v_row_mid::<TAPS, W, i16>(&r, taps.vk16, 6, MID_BIAS, o);
+            let windows = mid.array_windows::<TAPS>().zip(out);
+            let k = taps.vk16;
+            if k.iter().eq(k.iter().rev()) {
+                // Half-pel. Widen before adding mirrored predictions:
+                // two positive horizontal results may exceed i16.
+                for (r, o) in windows {
+                    for (i, d) in o.iter_mut().enumerate() {
+                        let pair = |t: usize| {
+                            let sum = i32::from(r[t][i]) + i32::from(r[TAPS - 1 - t][i]);
+                            sum * i32::from(k[t])
+                        };
+                        let mut acc = pair(0) + pair(1);
+                        if TAPS == 8 {
+                            acc += pair(2) + pair(3);
+                        }
+                        *d = ((acc >> 6) - MID_BIAS) as i16;
+                    }
+                }
+            } else {
+                for (r, o) in windows {
+                    v_row_mid::<TAPS, W, i16>(&r.each_ref(), k, 6, MID_BIAS, o);
+                }
             }
         }
     }
@@ -1795,7 +1864,7 @@ fn h_row_narrow<const TAPS: usize, const W: usize>(
     out: &mut [i16; W],
 ) {
     let taps: [&[u16; W]; TAPS] = core::array::from_fn(|t| src[t..t + W].try_into().expect("row"));
-    v_row_narrow::<TAPS, W>(&taps, k, sub, out);
+    v_row_narrow::<TAPS, W, u16, false>(&taps, k, sub, out);
 }
 
 /// One horizontal filter row over a fixed width with a 32-bit sum,
@@ -1812,14 +1881,13 @@ fn h_row_mid<const TAPS: usize, const W: usize>(
     v_row_mid::<TAPS, W, u16>(&taps, k, shift1, i32::from(sub), out);
 }
 
-/// One vertical filter row over fixed-width rows of 8-bit samples,
-/// summed in 16 bits, less `sub`.
+/// Fixed-width 8-bit sum or 10-bit residual, less `sub`.
 ///
 /// Keep the independent columns as the only loop. Each group of four
 /// taps is fixed by the chroma (4) or luma (8) interpolation table.
 #[inline(always)]
-fn v_row_narrow<const TAPS: usize, const W: usize>(
-    rows: &[&[u16; W]; TAPS],
+fn v_row_narrow<const TAPS: usize, const W: usize, T: Lane16, const REDUCED: bool>(
+    rows: &[&[T; W]; TAPS],
     k: &[i16; TAPS],
     sub: i16,
     out: &mut [i16; W],
@@ -1827,10 +1895,14 @@ fn v_row_narrow<const TAPS: usize, const W: usize>(
     use core::num::Wrapping;
     const { assert!(TAPS == 4 || TAPS == 8) };
     for (i, d) in out.iter_mut().enumerate() {
-        let tap = |t: usize| Wrapping(k[t]) * Wrapping(rows[t][i] as i16);
+        let tap = |t: usize| Wrapping(k[t]) * Wrapping(rows[t][i].s16());
         let mut acc = tap(0) + tap(1) + tap(2) + tap(3);
         if TAPS == 8 {
             acc += tap(4) + tap(5) + tap(6) + tap(7);
+        }
+        if REDUCED {
+            let centre = rows[TAPS / 2 - 1][i].s16() + rows[TAPS / 2][i].s16();
+            acc = Wrapping(acc.0 >> 2) + Wrapping(centre << 3);
         }
         *d = acc.0.wrapping_sub(sub);
     }
@@ -1847,6 +1919,21 @@ fn v_row_mid<const TAPS: usize, const W: usize, T: Lane16>(
     out: &mut [i16; W],
 ) {
     const { assert!(TAPS == 4 || TAPS == 8) };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::simd::filter_pairs(rows, k, shift, sub, out) {
+        return;
+    }
+    // Only the 10-bit first pass shifts by two. Subtract 32 from
+    // each centre tap: each sign sums to at most 32 in both tables,
+    // so the residual fits i16 (32 * 1023 = 32736). Restore the
+    // integral contribution after shifting, without rounding.
+    if shift == 2 {
+        let mut reduced = *k;
+        reduced[TAPS / 2 - 1] -= 32;
+        reduced[TAPS / 2] -= 32;
+        v_row_narrow::<TAPS, W, T, true>(rows, &reduced, sub as i16, out);
+        return;
+    }
     for (i, d) in out.iter_mut().enumerate() {
         let tap = |t: usize| i32::from(k[t]) * i32::from(rows[t][i].s16());
         let mut acc = tap(0) + tap(1) + tap(2) + tap(3);
@@ -1862,7 +1949,7 @@ fn v_row_mid<const TAPS: usize, const W: usize, T: Lane16>(
 /// operands (one widening multiply-accumulate per tap). A picture
 /// sample qualifies because the path is limited to 12-bit pictures
 /// ([`mid_fits_16`]).
-trait Lane16: Copy {
+trait Lane16: bytemuck::Pod {
     fn s16(self) -> i16;
 }
 
@@ -2044,7 +2131,7 @@ fn vpass_narrow<const TAPS: usize>(
     for (b, o) in blocks.iter_mut().enumerate() {
         let x = b * LANES;
         let block = rows.map(|row| row[x..x + LANES].try_into().expect("lanes"));
-        v_row_narrow::<TAPS, LANES>(&block, k, sub, o);
+        v_row_narrow::<TAPS, LANES, u16, false>(&block, k, sub, o);
     }
     let x0 = w - tail.len();
     for (i, d) in tail.iter_mut().enumerate() {
@@ -2682,7 +2769,7 @@ mod tests {
         // across each of its edges.
         let (pw, ph) = (104usize, 88usize);
         let mut saw_past_i16 = false;
-        for bd in [8u8, 9, 10, 12] {
+        for bd in [8u8, 9, 10, 11, 12] {
             let max = (1u32 << bd) - 1;
             let mut seed = 0x1234_5678u32 ^ u32::from(bd);
             for pattern in 0..2 {
