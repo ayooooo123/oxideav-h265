@@ -17,7 +17,8 @@ categories = ["multimedia::encoding", "multimedia::video"]
 exclude = ["/tests", "/fuzz"]
 
 [dependencies]
+bytemuck = "1"
 oxideav-core = "0.1"
 
 [patch.crates-io]
-oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "9a314bf862480d019dc1133847ff6262d14ba628" }
+oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "d6a7bbe05e08f05888d395995da9ec724e08d1dc" }

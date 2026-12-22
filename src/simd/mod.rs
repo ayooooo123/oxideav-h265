@@ -4,8 +4,8 @@
 //! stays the reference. On aarch64 the NEON forms run by default and
 //! [`set_enabled`]`(false)` selects the portable ones at run time; the two
 //! are compared bit for bit by `tests/simd_differential.rs` and this
-//! module's tests. Off aarch64 only the portable forms exist. All of the
-//! crate's `unsafe` code is confined to the `aarch64` submodule.
+//! module's tests. SIMD128 and SSE2 also accelerate selected filters.
+//! Architecture-specific code stays in this module and its children.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +18,7 @@ mod wasm32;
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Run the architecture kernels (`true`, the default) or the portable
-/// ones. No effect off aarch64.
+/// ones. No effect where no architecture kernels are available.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
@@ -27,8 +27,69 @@ pub fn set_enabled(on: bool) {
 #[must_use]
 #[inline(always)]
 pub fn enabled() -> bool {
+    (cfg!(all(target_arch = "x86_64", target_feature = "sse2")) && ENABLED.load(Ordering::Relaxed))
+        || wide_prediction()
+}
+
+/// Only these targets accelerate the general, wide prediction path.
+/// SSE2 accelerates the 16-bit path instead.
+#[inline]
+pub(crate) fn wide_prediction() -> bool {
     (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
         && ENABLED.load(Ordering::Relaxed)
+}
+
+/// Eight output samples from signed pairs of taps. SSE2 widens each
+/// pair to a 32-bit sum, including negative horizontal intermediates.
+/// Keep the wide bias until after shifting: the uncentred result may
+/// exceed i16::MAX, but the centred 8–12-bit prediction fits.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn filter_pairs<T: bytemuck::Pod, const N: usize, const W: usize>(
+    rows: &[&[T; W]; N],
+    taps: &[i16; N],
+    shift: i32,
+    sub: i32,
+    out: &mut [i16; W],
+) -> bool {
+    use core::arch::x86_64::*;
+    const { assert!(size_of::<T>() == 2 && (N == 4 || N == 8)) };
+    if !W.is_multiple_of(8) || !enabled() {
+        return false;
+    }
+    // SAFETY: SSE2 is available, Pod lanes contain no padding, and
+    // each eight-lane store and load is within the same W-sample row.
+    // The phase tables have exactly four or eight coefficients.
+    unsafe {
+        let bias = _mm_set1_epi32(sub);
+        let count = _mm_cvtsi32_si128(shift);
+        for x in (0..W).step_by(8) {
+            let pair = |t: usize| {
+                let a = _mm_loadu_si128(rows[t].as_ptr().add(x).cast());
+                let b = _mm_loadu_si128(rows[t + 1].as_ptr().add(x).cast());
+                let k = _mm_set1_epi32(i32::from(taps[t] as u16) | (i32::from(taps[t + 1]) << 16));
+                (
+                    _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k),
+                    _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k),
+                )
+            };
+            let (a, b) = pair(0);
+            let (c, d) = pair(2);
+            let mut lo = _mm_add_epi32(a, c);
+            let mut hi = _mm_add_epi32(b, d);
+            if N == 8 {
+                let (e, f) = pair(4);
+                let (g, h) = pair(6);
+                lo = _mm_add_epi32(lo, _mm_add_epi32(e, g));
+                hi = _mm_add_epi32(hi, _mm_add_epi32(f, h));
+            }
+            let centre = |sum| _mm_sub_epi32(_mm_sra_epi32(sum, count), bias);
+            let result = _mm_packs_epi32(centre(lo), centre(hi));
+            _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), result);
+        }
+    }
+    true
 }
 
 /// 16-bit filter inputs: samples of at most 15 bits (`u16`, read as the

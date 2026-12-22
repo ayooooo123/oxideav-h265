@@ -11,7 +11,7 @@
 mod fixture_bytes;
 
 use oxideav_core::{
-    CodecParameters, Decoder, Error, Frame, Packet, PixelFormat, TimeBase, VideoFrame,
+    CodecParameters, DecodedFrame, Decoder, Error, Frame, Packet, PixelFormat, TimeBase, VideoFrame,
 };
 
 /// A stream and the size and layout of each of its frames.
@@ -162,6 +162,86 @@ fn each_frame_reports_its_own_size_and_layout() {
     assert_eq!(seen, expected.len(), "frames");
     // After the end, the last frame returned.
     assert_eq!(report(&*dec), expected.last().copied());
+}
+
+/// Alternate APIs within each segment. Compare every visible byte with
+/// the sequence decoder's independently cropped output, including B frames.
+#[test]
+fn mixed_output_matches_cropped_pictures() {
+    let mut dec = decoder();
+    for (i, s) in segments().iter().enumerate() {
+        let mut packet = Packet::new(0, TimeBase::new(1, 25), s.bytes.to_vec());
+        packet.pts = Some(100 + i as i64);
+        dec.send_packet(&packet).unwrap();
+        dec.flush().unwrap();
+        if i != 0 {
+            let Ok(DecodedFrame::Owned(Frame::StreamParams(params))) = dec.receive_decoded() else {
+                panic!("missing format change at segment {i}");
+            };
+            assert_eq!(params.pixel_format, Some(s.format));
+            assert_eq!(
+                params.color_signal,
+                dec.output_params().unwrap().color_signal
+            );
+        }
+        let reference = oxideav_h265::sequence::decode_annexb_sequence(s.bytes).unwrap();
+        for (j, f) in reference.iter().enumerate() {
+            let output = if j == 1 {
+                DecodedFrame::Owned(dec.receive_frame().unwrap())
+            } else {
+                dec.receive_decoded().unwrap()
+            };
+            let pic = f.output_picture();
+            let native = cfg!(target_endian = "little") && pic.bit_depth_luma() > 8 && j != 1;
+            let frame = match output {
+                DecodedFrame::Picture(p) if native => {
+                    assert_eq!(p.rows(p.plane_count()), 0);
+                    assert!(p.row(p.plane_count(), 0).is_none());
+                    assert!(p.row(0, p.rows(0)).is_none());
+                    p.to_video_frame()
+                }
+                DecodedFrame::Owned(Frame::Video(v)) if !native => v,
+                _ => panic!("wrong output at segment {i}, frame {j}"),
+            };
+            assert_eq!(dec.output_params_generation(), i as u64);
+            assert_eq!(frame.pts, if j == 0 { packet.pts } else { None });
+            assert_geometry(&frame, (s.width, s.height, s.format), j);
+            let expected = pic.to_planar_u8().unwrap_or_else(|| pic.to_planar_le16());
+            let bytes = frame.image_planes().iter().flat_map(|p| &p.data);
+            assert!(bytes.eq(&expected), "segment {i}, frame {j}");
+        }
+        assert!(matches!(dec.receive_decoded(), Err(Error::Eof)));
+        dec.reset().unwrap();
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[test]
+fn retained_main10_survives_advancing_seeking_and_dropping_decoder() {
+    let mut dec = decoder();
+    let time_base = TimeBase::new(1, 25);
+    let packet = Packet::new(0, time_base, fixture_bytes::MAIN10_HEVC.repeat(3));
+    dec.send_packet(&packet).unwrap();
+    let Ok(DecodedFrame::Picture(held)) = dec.receive_decoded() else {
+        panic!("expected retained Main10 picture");
+    };
+    assert!(held.retained_bytes() >= 32 * 32 * 3);
+    let next = Packet::new(0, time_base, fixture_bytes::I_THEN_P_HEVC.to_vec());
+    dec.send_packet(&next).unwrap();
+    dec.reset().unwrap(); // Discard queued pictures and pending slices.
+    assert!(matches!(dec.receive_decoded(), Err(Error::NeedMore)));
+    dec.send_packet(&next).unwrap();
+    dec.flush().unwrap();
+    assert!(matches!(dec.receive_frame(), Ok(Frame::StreamParams(_))));
+    assert!(matches!(
+        dec.receive_decoded(),
+        Ok(DecodedFrame::Owned(Frame::Video(_)))
+    ));
+    drop(dec);
+
+    let frame = held.to_video_frame();
+    let bytes = frame.image_planes().iter().flat_map(|p| &p.data);
+    assert!(bytes.eq(&fixture_bytes::MAIN10_YUV[..32 * 32 * 3]));
 }
 
 /// One NAL unit per packet, receiving after each, as a demuxer feeds it.
