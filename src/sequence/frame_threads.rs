@@ -67,7 +67,7 @@ struct AbandonGuard(Arc<InFlightPicture>);
 
 impl Drop for AbandonGuard {
     fn drop(&mut self) {
-        if self.0.published_lines() < self.0.height() {
+        if self.0.done().is_none() {
             self.0.abandon();
         }
     }
@@ -154,6 +154,30 @@ pub(super) fn run(job: PictureJob) -> JobOutput {
     }
 }
 
+/// Prefixes the worker has finalized, independent of current readers.
+/// Before an error or unwind drops the picture, preserve exactly what a
+/// reader already waiting on each plane could have seen. The outer
+/// `AbandonGuard` fills only the remaining rows.
+struct Committed<'a, 'b> {
+    progress: Option<&'a InFlightPicture>,
+    recon: &'a mut PictureReconstructor<'b>,
+    motion: usize,
+    lines: usize,
+}
+
+impl Drop for Committed<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.progress {
+            p.preserve(
+                self.lines,
+                self.recon.picture(),
+                self.motion,
+                self.recon.field(),
+            );
+        }
+    }
+}
+
 /// The serial per-picture walk of [`super::SequenceDecoder`]'s
 /// `decode_picture_serial` with the §8.7 filters run row by row: with
 /// `publish`, CTB row `r`'s deblocking (and row `r − 1`'s SAO) runs as
@@ -170,6 +194,13 @@ fn decode_rows(
     reconstructor: &mut PictureReconstructor<'_>,
     publish: Option<&InFlightPicture>,
 ) -> Result<(), SequenceError> {
+    let mut committed = Committed {
+        progress: publish,
+        recon: reconstructor,
+        motion: 0,
+        lines: 0,
+    };
+    let reconstructor = &mut *committed.recon;
     let (w_ctbs, h_ctbs) = (geom.pic_w_ctbs as usize, geom.pic_h_ctbs as usize);
     let mut filter = RowFilterState::default();
     let mut ctus_in_row = vec![0usize; h_ctbs];
@@ -200,14 +231,15 @@ fn decode_rows(
                 // prediction, then deblock it and SAO what that makes
                 // final.
                 while complete < h_ctbs && ctus_in_row[complete] == w_ctbs {
-                    progress.publish_motion(complete + 1, reconstructor.field());
+                    committed.motion = complete + 1;
+                    progress.publish_motion(committed.motion, reconstructor.field());
                     if complete + 1 < h_ctbs {
                         reconstructor.save_unfiltered_last_line(complete);
                     }
-                    let lines = reconstructor.filter_ctb_row(complete, &mut filter);
+                    committed.lines = reconstructor.filter_ctb_row(complete, &mut filter);
                     complete += 1;
                     filtered = complete;
-                    progress.publish_lines(lines, reconstructor.picture());
+                    progress.publish_lines(committed.lines, reconstructor.picture());
                 }
             }
             Ok(())
@@ -257,5 +289,6 @@ fn decode_rows(
         reconstructor.filter_ctb_row(filtered, &mut filter);
         filtered += 1;
     }
+    committed.progress = None; // finish will publish the whole picture
     Ok(())
 }

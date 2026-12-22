@@ -3305,7 +3305,13 @@ fn decode_slice_segment_data(
         let ry = ctb_addr_rs / geom.pic_w_ctbs;
         let x_ctb = rx << geom.ctb_log2;
         let y_ctb = ry << geom.ctb_log2;
-        slice_addr_of[ctb_addr_rs as usize] = Some(slice_addr_rs);
+        // A complete row can already be visible to dependent pictures.
+        // Do not overwrite its samples, motion or syntax on a repeated CTU.
+        let owner = &mut slice_addr_of[ctb_addr_rs as usize];
+        if owner.is_some() {
+            return Err(SequenceError::Malformed("overlapping slice segments"));
+        }
+        *owner = Some(slice_addr_rs);
 
         // §9.3.1 / §9.3.2.1 — subset-boundary context handling inside
         // one slice segment. Item 2: the first CTU of a tile

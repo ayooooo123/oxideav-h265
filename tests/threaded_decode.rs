@@ -78,6 +78,44 @@ fn staged_fixtures_decode_identically_under_any_budget() {
 }
 
 #[test]
+fn repeated_slice_cannot_overwrite_a_completed_row() {
+    use oxideav_h265::{NalIter, SequenceError};
+
+    let stream = fixture_bytes::MULTI_SLICE_HEVC;
+    let units: Vec<_> = NalIter::new(stream).map(Result::unwrap).collect();
+    let second = units
+        .iter()
+        .position(|unit| unit.header.is_vcl() && unit.rbsp[0] & 0x80 == 0)
+        .expect("fixture must have a continuation segment");
+    for threads in [1, 4] {
+        assert!(!decode_with(stream, threads).is_empty());
+
+        let mut repeated = SequenceDecoder::new();
+        repeated.set_threads(threads);
+        for unit in &units[..=second] {
+            repeated.push_nal_unit(unit.clone()).unwrap();
+        }
+        repeated.push_nal_unit(units[second].clone()).unwrap();
+        // EOS ends the picture outside flush: this is what sends the
+        // malformed picture to a frame worker when the budget permits.
+        let result = repeated.push_annexb(&[0, 0, 1, 0x48, 0x01, 0x80]);
+        if threads > 1 && !cfg!(target_arch = "wasm32") {
+            result.expect("EOS must enqueue this picture before the worker reports an error");
+            assert!(matches!(
+                repeated.flush(),
+                Err(SequenceError::Malformed("overlapping slice segments"))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SequenceError::Malformed("overlapping slice segments"))
+            ));
+        }
+        assert!(repeated.take_decoded().is_empty());
+    }
+}
+
+#[test]
 fn tool_axis_fixtures_decode_identically_under_any_budget() {
     use fixture_bytes::r410::*;
     for (name, stream) in [
