@@ -1072,7 +1072,19 @@ pub(crate) fn predict_inter_pu_into(
     weights: Option<&crate::inter_pred::PuWeights>,
 ) -> Result<(), ReconError> {
     let cat = params.chroma_array_type;
-    if crate::simd::enabled() {
+    let (sw, sh) = if cat != 0 { sub_wh_c(cat) } else { (1, 1) };
+    if n_pb_w < sw || n_pb_h < sh {
+        return Err(ReconError::InterPred(crate::inter_pred::InterPredError::EmptyBlock));
+    }
+    if !l0.pred_flag && !l1.pred_flag {
+        return Err(ReconError::InterPred(crate::inter_pred::InterPredError::EmptyPlane));
+    }
+    // The general SIMD path clips at the reference depth. A caller
+    // supplying a different destination needs the per-plane path below.
+    if crate::simd::wide_prediction()
+        && pic.bit_depth_luma() == params.bit_depth_luma
+        && (cat == 0 || pic.bit_depth_chroma() == params.bit_depth_chroma)
+    {
         // Build the §8.5.3.3.2 reference planes for each used list.
         let lp0 = build_list_prediction(&l0, params)?;
         let lp1 = build_list_prediction(&l1, params)?;
@@ -1150,7 +1162,6 @@ pub(crate) fn predict_inter_pu_into(
             [ref_plane(&lists[0], plane)?, ref_plane(&lists[1], plane)?],
         );
     }
-    let (sw, sh) = if cat != 0 { sub_wh_c(cat) } else { (1, 1) };
     for (ci, (plane, refs)) in planes.iter().take(n_planes).enumerate() {
         let luma = ci == 0;
         let (x0, y0, w, h) = if luma {
@@ -1184,8 +1195,40 @@ pub(crate) fn predict_inter_pu_into(
                 ),
             },
         };
+        // Explicit neutral weights cancel their denominator, including
+        // the rounding term. Only the lists in use contribute.
+        let combine = match combine {
+            Combine::Explicit(d, a, x, b, y) if d <= 7
+                && (!lists[0].pred_flag || (a == 1 << d && x == 0))
+                && (!lists[1].pred_flag || (b == 1 << d && y == 0)) => Combine::Default,
+            other => other,
+        };
         let bit_depth = pic.bit_depth(*plane);
-        if crate::inter_pred::mid_fits_16(bit_depth) {
+        let ref_depth = if luma { params.bit_depth_luma } else { params.bit_depth_chroma };
+        if ref_depth == bit_depth && matches!(combine, Combine::Default) {
+            // Chroma can still be fractional when luma is not. Every
+            // active list must cover the entire rectangle at full pel.
+            let integer = |index: usize| {
+                let reference = refs[index].as_ref()?;
+                let (mv, shift) = if luma { (lists[index].mv_l, 2) } else { (lists[index].mv_c, 3) };
+                if (mv[0] | mv[1]) & ((1 << shift) - 1) != 0 {
+                    return None;
+                }
+                Some((reference, (x0 as i32 + (mv[0] >> shift), y0 as i32 + (mv[1] >> shift))))
+            };
+            let (dst, stride, (ox, oy)) = pic.plane_mut_origin(*plane);
+            let dst = &mut dst[(y0 - oy) * stride + (x0 - ox)..];
+            let done = match (integer(0), integer(1)) {
+                (Some(a), Some(b)) => RefPlane::average_integer(a, b, (w, h), dst, stride),
+                (Some((p, pos)), None) if !lists[1].pred_flag => p.copy_integer(pos, (w, h), dst, stride),
+                (None, Some((p, pos))) if !lists[0].pred_flag => p.copy_integer(pos, (w, h), dst, stride),
+                _ => false,
+            };
+            if done {
+                continue;
+            }
+        }
+        if ref_depth <= bit_depth && crate::inter_pred::mid_fits_16(bit_depth) {
             // The combine at 16-bit intermediate precision: the same
             // samples from narrower arrays.
             MC_SCRATCH16.with(|cell| {
@@ -4208,6 +4251,158 @@ mod tests {
             for xc in 0..4 {
                 assert_eq!(pic.sample(Plane::Cb, xc, yc), 128);
                 assert_eq!(pic.sample(Plane::Cr, xc, yc), 128);
+            }
+        }
+    }
+
+    #[test]
+    fn inter_rejects_empty_components_and_preserves_wide_first_pass() {
+        let mut params = tiny_params();
+        params.bit_depth_luma = 12;
+        params.bit_depth_chroma = 12;
+        let mut reference = Picture::new(16, 16, 1, 12, 12);
+        reference.set_sample(Plane::Luma, 4, 4, 1536);
+        let list = |pred_flag| ResolvedList {
+            pred_flag, mv_l: [1, 0], mv_c: [0; 2], ref_pic: &reference,
+        };
+        let actual = crate::simd::both(|| {
+            let mut dst = Picture::new(16, 16, 1, 10, 10);
+            for rect in [(4, 16, 8, 0), (16, 4, 0, 8), (0, 0, 1, 4), (0, 0, 4, 1)] {
+                assert!(matches!(
+                    predict_inter_pu_into(&mut dst, &params, rect, list(true), list(false), None),
+                    Err(ReconError::InterPred(crate::inter_pred::InterPredError::EmptyBlock))
+                ));
+            }
+            predict_inter_pu_into(&mut dst, &params, (4, 4, 8, 8), list(true), list(false), None).unwrap();
+            dst.sample(Plane::Luma, 4, 4)
+        });
+        // Quarter-pel tap 58, >>2 then a rounded >>4, clipped to ten bits.
+        assert_eq!(actual, (1023, 1023));
+    }
+
+    #[test]
+    fn inter_integer_keeps_destination_clipping() {
+        let mut params = tiny_params();
+        params.bit_depth_luma = 10;
+        params.bit_depth_chroma = 10;
+        let mut reference = Picture::new(16, 16, 1, 10, 10);
+        for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+            reference.plane_mut(plane).0.fill(600);
+        }
+        let inactive = Picture::new(16, 16, 0, 8, 8);
+        crate::simd::both(|| {
+            for mv in [[0, 0], [1, 0], [0, 3], [1, 1]] {
+                let list = |pred_flag| ResolvedList {
+                    pred_flag, mv_l: mv, mv_c: mv,
+                    ref_pic: if pred_flag { &reference } else { &inactive },
+                };
+                let mut dst = Picture::new(16, 16, 1, 8, 8);
+                predict_inter_pu_into(&mut dst, &params, (0, 0, 8, 8), list(true), list(false), None).unwrap();
+                for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                    assert_eq!(dst.sample(plane, 0, 0), 255);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn inter_weighted_prediction_clips_at_the_wider_destination() {
+        use crate::inter_pred::{PuWeights, WpListWeights};
+        let mut params = tiny_params();
+        params.bit_depth_luma = 8;
+        params.bit_depth_chroma = 8;
+        let mut reference = Picture::new(16, 16, 1, 8, 8);
+        reference.plane_mut(Plane::Luma).0.fill(200);
+        let list = |pred_flag| ResolvedList {
+            pred_flag, mv_l: [1, 1], mv_c: [0, 0], ref_pic: &reference,
+        };
+        let w = WpListWeights { w_luma: 2, o_luma: 0, w_cb: 1, o_cb: 0, w_cr: 1, o_cr: 0 };
+        let weights = PuWeights {
+            luma_log2_weight_denom: 0, chroma_log2_weight_denom: 0, l0: w, l1: w,
+        };
+        crate::simd::both(|| {
+            let mut dst = Picture::new(16, 16, 1, 10, 10);
+            predict_inter_pu_into(&mut dst, &params, (0, 0, 8, 8), list(false), list(true), Some(&weights)).unwrap();
+            assert_eq!(dst.sample(Plane::Luma, 3, 3), 400);
+            let result = predict_inter_pu_into(
+                &mut dst, &params, (0, 0, 8, 8), list(false), list(false), None,
+            );
+            assert!(matches!(result, Err(ReconError::InterPred(
+                crate::inter_pred::InterPredError::EmptyPlane
+            ))));
+            assert_eq!(dst.sample(Plane::Luma, 3, 3), 400);
+        });
+    }
+
+    #[test]
+    fn inter_neutral_list1_keeps_chroma_phase_and_clipped_edges() {
+        use crate::inter_pred::{PuWeights, WpListWeights};
+        let mut params = tiny_params();
+        let neutral = WpListWeights { w_luma: 8, o_luma: 0, w_cb: 4, o_cb: 0, w_cr: 4, o_cr: 0 };
+        let weights = PuWeights {
+            luma_log2_weight_denom: 3,
+            chroma_log2_weight_denom: 2,
+            l0: WpListWeights { w_luma: -3, o_cr: 2, ..neutral },
+            l1: neutral,
+        };
+        for depth in [8, 10, 12, 14] {
+            params.bit_depth_luma = depth;
+            params.bit_depth_chroma = depth;
+            let mut reference = Picture::new(16, 16, 1, depth, depth);
+            for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                for (i, v) in reference.plane_mut(plane).0.iter_mut().enumerate() {
+                    *v = (((i * 79 + 13) & 255) << (depth - 8)) as u16;
+                }
+            }
+            for mv in [[8, -8], [4, 0], [-24, 0], [0, 24]] {
+                let list = |pred_flag| ResolvedList {
+                    pred_flag, mv_l: mv, mv_c: mv, ref_pic: &reference,
+                };
+                let (portable, arch) = crate::simd::both(|| {
+                    let mut dst = Picture::new(16, 16, 1, depth, depth);
+                    predict_inter_pu_into(
+                        &mut dst, &params, (4, 4, 8, 8), list(false), list(true), Some(&weights),
+                    ).unwrap();
+                    dst
+                });
+                for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                    assert_eq!(portable.plane(plane), arch.plane(plane), "{depth} {mv:?} {plane:?}");
+                }
+                assert_eq!(portable.sample(Plane::Luma, 4, 4), reference.sample(
+                    Plane::Luma, (4 + mv[0] / 4).clamp(0, 15) as usize,
+                    (4 + mv[1] / 4).clamp(0, 15) as usize,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn inter_integer_bi_rounds_odd_pairs_and_reads_published_rows() {
+        use crate::progress::{InFlightPicture, Pending};
+        for depth in [8, 10, 12, 16] {
+            let mut params = tiny_params();
+            params.bit_depth_luma = depth;
+            params.bit_depth_chroma = depth;
+            let mut a = Picture::new(32, 32, 1, depth, depth);
+            let mut b = Picture::new(32, 32, 1, depth, depth);
+            let max = ((1u32 << depth) - 1) as u16;
+            for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                a.plane_mut(plane).0.fill(max);
+                b.plane_mut(plane).0.fill(max - 3);
+            }
+            let progress = std::sync::Arc::new(InFlightPicture::new(&b, 4));
+            progress.publish_lines(32, &b);
+            let right = b.pending_stand_in(Pending(progress));
+            let l0 = ResolvedList { pred_flag: true, mv_l: [-4, 0], mv_c: [-8, 0], ref_pic: &a };
+            let l1 = ResolvedList { pred_flag: true, mv_l: [0, 4], mv_c: [0, 8], ref_pic: &right };
+            let mut dst = Picture::new(32, 32, 1, depth, depth);
+            predict_inter_pu_into(&mut dst, &params, (8, 8, 16, 16), l0, l1, None).unwrap();
+            for p in [Plane::Luma, Plane::Cb, Plane::Cr] {
+                let left = if p == Plane::Luma { 8 } else { 4 };
+                assert_eq!(dst.sample(p, left - 1, left), 0);
+                let rounded = i32::from(max) - 1;
+                assert_eq!(dst.sample(p, left, left), rounded);
+                assert_eq!(dst.sample(p, left * 3 - 1, left * 3 - 1), rounded);
             }
         }
     }
