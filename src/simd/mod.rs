@@ -4,8 +4,8 @@
 //! stays the reference. On aarch64 the NEON forms run by default and
 //! [`set_enabled`]`(false)` selects the portable ones at run time; the two
 //! are compared bit for bit by `tests/simd_differential.rs` and this
-//! module's tests. Off aarch64 only the portable forms exist. All of the
-//! crate's `unsafe` code is confined to the `aarch64` submodule.
+//! module's tests. SIMD128 and SSE2 also accelerate selected filters.
+//! Architecture-specific code stays in this module and its children.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,10 +15,15 @@ mod aarch64;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(unsafe_code)]
 mod wasm32;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[allow(unsafe_code)]
+mod x86_64;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) use x86_64::horizontal;
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Run the architecture kernels (`true`, the default) or the portable
-/// ones. No effect off aarch64.
+/// ones. No effect where no architecture kernels are available.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
@@ -27,8 +32,69 @@ pub fn set_enabled(on: bool) {
 #[must_use]
 #[inline(always)]
 pub fn enabled() -> bool {
+    (cfg!(all(target_arch = "x86_64", target_feature = "sse2")) && ENABLED.load(Ordering::Relaxed))
+        || wide_prediction()
+}
+
+/// Only these targets accelerate the general, wide prediction path.
+/// SSE2 accelerates the 16-bit path instead.
+#[inline]
+pub(crate) fn wide_prediction() -> bool {
     (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "wasm32", target_feature = "simd128")))
         && ENABLED.load(Ordering::Relaxed)
+}
+
+/// Eight output samples from signed pairs of taps. SSE2 widens each
+/// pair to a 32-bit sum, including negative horizontal intermediates.
+/// Keep the wide bias until after shifting: the uncentred result may
+/// exceed i16::MAX, but the centred 8–12-bit prediction fits.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+#[allow(unsafe_code)]
+pub(crate) fn filter_pairs<T: bytemuck::Pod, const N: usize, const W: usize>(
+    rows: &[&[T; W]; N],
+    taps: &[i16; N],
+    shift: i32,
+    sub: i32,
+    out: &mut [i16; W],
+) -> bool {
+    use core::arch::x86_64::*;
+    const { assert!(size_of::<T>() == 2 && (N == 4 || N == 8)) };
+    if !W.is_multiple_of(8) || !enabled() {
+        return false;
+    }
+    // SAFETY: SSE2 is available, Pod lanes contain no padding, and
+    // each eight-lane store and load is within the same W-sample row.
+    // The phase tables have exactly four or eight coefficients.
+    unsafe {
+        let bias = _mm_set1_epi32(sub);
+        let count = _mm_cvtsi32_si128(shift);
+        for x in (0..W).step_by(8) {
+            let pair = |t: usize| {
+                let a = _mm_loadu_si128(rows[t].as_ptr().add(x).cast());
+                let b = _mm_loadu_si128(rows[t + 1].as_ptr().add(x).cast());
+                let k = _mm_set1_epi32(i32::from(taps[t] as u16) | (i32::from(taps[t + 1]) << 16));
+                (
+                    _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k),
+                    _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k),
+                )
+            };
+            let (a, b) = pair(0);
+            let (c, d) = pair(2);
+            let mut lo = _mm_add_epi32(a, c);
+            let mut hi = _mm_add_epi32(b, d);
+            if N == 8 {
+                let (e, f) = pair(4);
+                let (g, h) = pair(6);
+                lo = _mm_add_epi32(lo, _mm_add_epi32(e, g));
+                hi = _mm_add_epi32(hi, _mm_add_epi32(f, h));
+            }
+            let centre = |sum| _mm_sub_epi32(_mm_sra_epi32(sum, count), bias);
+            let result = _mm_packs_epi32(centre(lo), centre(hi));
+            _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), result);
+        }
+    }
+    true
 }
 
 /// 16-bit filter inputs: samples of at most 15 bits (`u16`, read as the
@@ -111,6 +177,10 @@ pub(crate) fn sao_edge(
     if enabled() {
         return wasm32::sao_edge(span, cur, a, b, by_edge, max);
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if enabled() {
+        return x86_64::sao_edge(span, cur, a, b, by_edge, max);
+    }
     let _ = (span, cur, a, b, by_edge, max);
     0
 }
@@ -136,6 +206,10 @@ pub(crate) fn sao_band(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if enabled() {
         return wasm32::sao_band(span, cur, band_shift, bands, off, max);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if enabled() {
+        return x86_64::sao_band(span, cur, band_shift, bands, off, max);
     }
     let _ = (span, cur, band_shift, bands, off, max);
     0
@@ -196,6 +270,11 @@ pub(crate) fn luma_edge(
     if enabled() {
         return wasm32::luma_edge(samples, q00, stride, vertical, decision, tc, max);
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if max <= 4095 && enabled() {
+        x86_64::luma_edge(samples, q00, stride, vertical, decision, tc, max);
+        return true;
+    }
     let _ = (samples, q00, stride, vertical, decision, tc, max);
     false
 }
@@ -218,9 +297,8 @@ pub(crate) fn add_residual_row(dst: &mut [u16], res: &[i32], max: i32) -> bool {
 #[cfg(test)]
 static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `f` with the portable kernels, then with the architecture ones (the
-/// portable ones again off aarch64), holding the switch for the whole call
-/// and restoring the default even when `f` panics.
+/// `f` with the portable kernels, then with the available architecture
+/// kernels, holding the switch and restoring it even when `f` panics.
 #[cfg(test)]
 pub(crate) fn both<R>(f: impl Fn() -> R) -> (R, R) {
     struct Restore;
@@ -237,7 +315,13 @@ pub(crate) fn both<R>(f: impl Fn() -> R) -> (R, R) {
     (portable, f())
 }
 
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )
+))]
 mod tests {
     use super::*;
     use crate::inter_pred::{RefPlane, interp_chroma_block, interp_luma_block};
@@ -286,6 +370,46 @@ mod tests {
                 "case {case}: luma {luma} {w}x{h} at ({x},{y}) phase ({xf},{yf}) \
                  {bit_depth}-bit on {pw}x{ph}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sao_tail_reads_only_the_original_samples() {
+        // Nonzero default, equal neighbours, and the 31 -> 0 band seam.
+        let row = [
+            0, 1, 127, 126, 255, 0, 127, 0, 2, 126, 255, 255, 126, 127, 127, 2, 0,
+        ];
+        let off = [9, -12, -3, 13, 17];
+        for n in 7..=row.len() - 2 {
+            let (portable, arch) = both(|| {
+                let mut edge = [0; 15];
+                let mut band = [0; 15];
+                let cur = &row[1..1 + n];
+                let e = sao_edge(&mut edge[..n], cur, &row[..n], &row[2..2 + n], off, 255);
+                let b = sao_band(&mut band[..n], cur, 3, [30, 31, 0, 1], &off, 255);
+                (e, b, edge, band)
+            });
+            assert_eq!((portable.0, portable.1), (0, 0));
+            let written = if n < 8 { 0 } else { n };
+            assert_eq!((arch.0, arch.1), (written, written));
+            for i in 0..written {
+                let c = i32::from(row[i + 1]);
+                let category =
+                    2 + (c - i32::from(row[i])).signum() + (c - i32::from(row[i + 2])).signum();
+                let band = match c >> 3 {
+                    30 => 1,
+                    31 => 2,
+                    0 => 3,
+                    1 => 4,
+                    _ => 0,
+                };
+                assert_eq!(
+                    i32::from(arch.2[i]),
+                    (c + off[category as usize]).clamp(0, 255)
+                );
+                assert_eq!(i32::from(arch.3[i]), (c + off[band]).clamp(0, 255));
+            }
         }
     }
 
@@ -443,6 +567,55 @@ mod tests {
                 portable == arch,
                 "case {case}: {w}x{h} at ({x_pb},{y_pb}) cat {cat} {bit_depth}-bit kind {kind}"
             );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn luma_edge_matches_scalar_at_limits_and_odd_strides() {
+        use crate::deblock::filter_luma_sample;
+        for vertical in [false, true] {
+            let (stride, q00, along, across) = if vertical { (11, 4, 11, 1) } else { (7, 28, 1, 7) };
+            for depth in [8, 10, 12, 13] {
+                let max = (1 << depth) - 1;
+                let mut input = vec![0u16; q00 + 3 * along + 3 * across + 1];
+                for (k, (p, q)) in [
+                    ([0, max, 0, max], [max, 0, max, 0]),
+                    ([max; 4], [max - 3, max, max, max]),
+                    ([max, 0, max, 0], [0, max, 0, max]),
+                    ([0, 3, 1, 7], [2, 5, 1, 3]),
+                ].into_iter().enumerate() {
+                    for i in 0..4 {
+                        input[q00 + k * along - (i + 1) * across] = p[i] as u16;
+                        input[q00 + k * along + i * across] = q[i] as u16;
+                    }
+                }
+                for (de, dep, deq) in [(2, 1, 1), (1, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 1)] {
+                    for tc in [0, 1, 5, 24 << (depth - 8)] {
+                        let mut expected = input.clone();
+                        for k in 0..4 {
+                            let b = q00 + k * along;
+                            let p = core::array::from_fn(|i| i32::from(input[b - (i + 1) * across]));
+                            let q = core::array::from_fn(|i| i32::from(input[b + i * across]));
+                            let out = filter_luma_sample(p, q, de, dep, deq, tc, depth);
+                            for i in 0..out.ndp {
+                                expected[b - (i + 1) * across] = out.p[i] as u16;
+                            }
+                            for i in 0..out.ndq {
+                                expected[b + i * across] = out.q[i] as u16;
+                            }
+                        }
+                        let (off, on) = both(|| {
+                            let mut buf = input.clone();
+                            let ran = luma_edge(&mut buf, q00, stride, vertical, (de, dep, deq), tc, max);
+                            (ran, buf)
+                        });
+                        assert!(!off.0 && off.1 == input);
+                        assert_eq!(on.0, depth <= 12);
+                        assert_eq!(on.1, if on.0 { expected } else { input.clone() });
+                    }
+                }
+            }
         }
     }
 
